@@ -21,8 +21,8 @@ history and known-transaction retrieval worked over SSL. Plain WS failed on
 the configured port while WSS succeeded. Flux's `electrumx.runonflux.io`
 answered over TCP and supported tested version/header/subscription/history
 calls; other tested transports/hosts were unavailable. Other configured
-networks were Unsupported or Unavailable as detailed in the
-[network table](coin-registry-compatibility-audit.md).
+networks were Unsupported or Unavailable as indicated by their configuration;
+see the [coin registry report](coin-registry-and-network-compatibility.md).
 An unreachable public endpoint is not evidence of a shared-client defect.
 
 ## Limitations and verification
@@ -33,12 +33,11 @@ endpoints, but live notification delivery was not observed. BTCZ servers
 returned `-32601` for remote unsubscribe RPCs; the client suppresses local
 notifications instead of sending unsupported unsubscribe methods.
 
-The historical bounded probes used read-only requests and a known public
-BitcoinZ transaction ID. Exact test-suite results and transport findings are
-preserved in the [historical record](coin-registry-compatibility-audit.md).
+The bounded probes used read-only requests and a known public BitcoinZ
+transaction ID. Endpoint availability can change over time.
 
 ## References and provenance
 
 Endpoint declarations are in the per-coin JSON under
-[`src/coins/`](../src/coins/). The historical record contains the bounded
-probe scope, network-by-network results, and Python 3.10.11 test count.
+[`src/coins/`](../src/coins/). Network verification status is summarized in the
+[coin registry report](coin-registry-and-network-compatibility.md).

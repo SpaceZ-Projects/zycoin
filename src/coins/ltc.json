@@ -1,0 +1,31 @@
+{
+  "ID": "ltc",
+  "NAME": "Litecoin",
+  "SYMBOL": "LTC",
+  "BIP44_COIN_TYPE": 2,
+  "WIF_PREFIX": 176,
+  "ADDRTYPE_P2PKH": "30",
+  "ADDRTYPE_P2SH": "32",
+  "DEFAULT_PORTS": {
+    "t": "50001",
+    "s": "50002"
+  },
+  "SERVERS": [
+    "electrum.ltc.xurious.com",
+    "backup.electrum-ltc.org",
+    "ltc.aftrek.org"
+  ],
+  "EXPLORER": "https://litecoinspace.org/",
+  "BITCORE_API": "https://litecoinspace.org/api/v1/",
+  "BITCORE_SOCKET_PATH": "",
+  "XPUB_HEADERS": {
+    "standard": 76067358
+  },
+  "XPRV_HEADERS": {
+    "standard": 76066276
+  },
+  "BRANCH_ID": 0,
+  "TX_VERSION": 2,
+  "OVERWINTERED": false,
+  "VERSION_GROUP_ID": null
+}

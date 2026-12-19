@@ -1,41 +1,27 @@
 # Transparent transaction construction and signing
 
-## Purpose and scope
-
-Record the offline transparent transaction API and its deliberately narrow
-coin/network compatibility gate.
-
-## Implemented functionality
-
-The public API includes `TransparentInput`, `TransparentOutput`,
-`UnsignedTransparentTransaction`, `SignedTransparentTransaction`,
+ZyCoin exposes `TransatcionInput`, `TransatcionOutput`,
+`UnsignedTransaction`, `SignedTransaction`,
 `create_unsigned_transaction`, `sign_transaction`,
-`verify_transaction_signatures`, and `zip243_signature_hash`. The enabled
-subset is BitcoinZ mainnet P2PKH with Overwintered v4, ZIP-243, configured
-Canopy branch ID, compressed BIP-44 keys, and `SIGHASH_ALL`. Input/output
-ordering is preserved and fees are explicit.
+`verify_transaction_signatures`, and `zip243_signature_hash`.
 
-## Verification and status
+The supported signing configurations are BTCZ, FLUX, ZCL, and ZER mainnet
+P2PKH with an Overwintered version-4 transaction, ZIP-243, each network's
+configured consensus branch ID and maximum money, compressed BIP-44 keys, and
+`SIGHASH_ALL`. Their transaction, upgrade, signature-hash, and amount
+parameters are linked to upstream source files in each coin definition.
+Construction and signing fail closed when the requested network lacks
+verified signing, derivation, or address parameters. Other coin/network
+signing combinations are explicitly unsupported.
 
-All 10 upstream ZIP-243 reference sighash cases pass. Deterministic synthetic
-single- and multi-input P2PKH tests exercise construction, serialization,
-signing, verification, fee/order rules, and tamper rejection. BitcoinZ status
-remains **Partially Verified**: no independent complete signed-transaction
-vector or live wallet comparison was recorded. Other coin/network signing
-combinations remain **Unsupported**.
+The retained upstream ZIP-243 reference fixture covers ten signature-hash
+cases. Synthetic transaction tests cover construction, signing, verification,
+and tamper rejection. No independent complete signed-transaction vector or
+live wallet comparison is claimed.
 
-## Limitations
+The builder does not select UTXOs, estimate fees, generate change, create
+shielded bundles, or broadcast transactions. The caller must verify UTXO data,
+calculate fees, and protect signed raw transactions.
 
-The builder does not select UTXOs, estimate fees, or generate change.
-Sapling, JoinSplits, P2SH inputs, other hash types/formats, and broadcasting
-are unsupported. The API fails closed when signing parameters or verified
-derivation/address parameters are missing.
-
-## Verification record and sources
-
-The 10 upstream digest vectors are retained in
-[`tests/fixtures/zip243_reference.json`](../tests/fixtures/zip243_reference.json).
-Python 3.10.11 validation recorded 34 passing tests and successful
-`compileall`; wheel/sdist and clean-wheel API/resource checks passed. The full
-coin matrix and test context remain in the
-[historical compatibility record](coin-registry-compatibility-audit.md).
+See the [user guide](../docs/USER_GUIDE.md#transparent-transaction-construction-and-signing)
+and [`tests/fixtures/zip243_reference.json`](../tests/fixtures/zip243_reference.json).

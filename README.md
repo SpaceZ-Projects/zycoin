@@ -1,40 +1,64 @@
 # ZyCoin
 
-ZyCoin is a Python library for coin-aware wallet primitives and asynchronous
-blockchain clients. It discovers coin and network settings from JSON
-configurations, allowing compatible additions without separate coin-specific
-implementation modules.
+ZyCoin is an asynchronous Python library for querying and monitoring supported
+mainnet coins through Electrum and Bitcore-compatible services. It also provides
+coin-aware address, key, keystore, and transparent transaction helpers.
 
-## Capabilities
+## Install
 
-- Password-free BIP-39-based BIP-44 transparent and Sapling ZIP32 derivation,
-  address generation, and explicit encrypted key-record import/export.
-- Shared Sapling ZIP32 viewing-key derivation, compact-output scanning, note
-  trial decryption, nullifier derivation, and commitment-tree witnesses, with
-  coin-specific support gated by verification evidence.
-- Asynchronous Electrum, Bitcore REST/Socket.IO, and Lightwalletd clients.
-- Offline transparent transaction construction and signing for explicitly
-  verified configurations; transaction broadcasting is not provided.
-
-Sapling transaction proving and signing are not implemented. Lightwalletd
-positions remain endpoint-derived rather than consensus-authenticated, and
-BitcoinZ Sapling spending remains gated. See the reports index for the
-historical verification evidence and current status classifications.
-
-## Installation
-
-Python 3.10 or later is required:
-
-```sh
+```bash
 python -m pip install zycoin
 ```
 
-## Documentation and reports
+For development from a checkout:
 
-- [Documentation index](docs/README.md) — installation, usage, derivation,
-  clients, transparent transactions, Sapling, and security limitations.
-- [Reports index](reports/README.md) — chronological technical reports and
-  verification history.
+```bash
+python -m pip install -e .
+```
 
-The package uses synthetic examples only in its documentation. Never expose a
-recovery phrase or private key in logs, source control, or support requests.
+Python 3.10 or newer is required.
+The bundled mainnet coins are BTCZ, FLUX, ZER, ZERC, KMD, and LTC.
+
+## Quick start
+
+```python
+import asyncio
+from zycoin.manager import ClientManager
+
+
+async def main():
+    manager = ClientManager()
+    manager.on_status = lambda event: print("status:", event)
+    manager.add("btcz")  # Uses the configured Electrum transports first.
+    try:
+        client = await manager.connect("btcz")
+        print(await client.server_version())
+    finally:
+        await manager.disconnect_all()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+This example needs a reachable public Electrum server. For local, network-free
+examples and complete guides, see the [documentation index](docs/index.md).
+
+## Documentation
+
+- [Getting started](docs/getting-started.md)
+- [Supported coins](docs/supported-coins.md)
+- [ClientManager](docs/client-manager.md)
+- [Electrum client](docs/electrum.md)
+- [Bitcore client](docs/bitcore.md)
+- [Events and callbacks](docs/events.md)
+- [Cryptography and addresses](docs/cryptography.md)
+- [Keystores and BIP44](docs/keystore.md)
+- [Transactions](docs/transactions.md)
+- [Coin configuration](docs/coin-configuration.md)
+- [Errors and troubleshooting](docs/troubleshooting.md)
+- [Runnable examples](examples/)
+
+## License
+
+MIT. See [LICENSE](LICENSE).

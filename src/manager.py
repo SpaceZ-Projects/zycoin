@@ -1,30 +1,26 @@
 
 import asyncio
-from urllib.parse import urlsplit
-
+import hashlib
+import inspect
+import json
+import logging
+from collections import OrderedDict
 from .clients import ElectrumClient, BitcoreClient
-from .coins import (
-    CoinConfig,
-    ConfigurationError,
-    get_coin_config as get_coin_config,
-    get_coin_network as get_coin_network,
-    load_coin_configs,
-    set_active_network,
-)
+from .coin_loader import get_coin
+
+logger = logging.getLogger(__name__)
 
 
 class ClientManager:
 
-    def __init__(self, coin_configs=None):
-        self.coin_configs = (
-            load_coin_configs()
-            if coin_configs is None
-            else dict(coin_configs)
-        )
+    def __init__(self):
         self.clients = {}
+        self.coin_configs = {}
         self.protocols = {}
         self._switch_locks = {}
-        self._network_configs = {}
+        self._last_status = {}
+        self._seen_notifications = OrderedDict()
+        self._notification_cache_size = 10000
 
         self.on_block_events = None
         self.on_address_events = None
@@ -32,138 +28,169 @@ class ClientManager:
 
         self.ks = None
 
-    def add(self, coin, protocol=None, network="mainnet"):
-        key = coin.strip().lower()
-
-        if key not in self.coin_configs:
-            raise ConfigurationError(f"unknown coin: {coin}")
+    def add(self, coin, protocol=None):
+        coin_config = get_coin(coin)
+        key = coin_config.ID
 
         if key in self.clients:
-            if self._network_configs[key].network_id != network:
-                raise ConfigurationError(
-                    f"coin '{key}' is already registered for network "
-                    f"'{self._network_configs[key].network_id}'"
-                )
             return self.clients[key]
 
-        coin_config = self.coin_configs[key]
-        if not isinstance(coin_config, CoinConfig):
-            raise ConfigurationError(f"invalid configuration for coin '{key}'")
-        network_config = coin_config.get_network(network)
-        self._network_configs[key] = network_config
+        transport_ports = {"tcp": "t", "ssl": "s", "wss": "w"}
+        electrum_protocols = [
+            protocol_name
+            for protocol_name, port_key in transport_ports.items()
+            if coin_config.SERVERS and port_key in coin_config.DEFAULT_PORTS
+        ]
 
-        electrum_protocols = ["tcp", "ssl", "wss", "ws"]
-
-        if protocol == "lightwalletd":
-            if not network_config.lightwalletd_endpoints:
-                raise ValueError(
-                    f"Coin '{key}' has no Lightwalletd servers"
-                )
-            protocols = ["lightwalletd"]
-
-        elif protocol == "bitcore":
+        if protocol == "bitcore":
             protocols = ["bitcore"] + electrum_protocols
 
-        elif protocol in electrum_protocols:
+        elif protocol in transport_ports:
+            if protocol not in electrum_protocols:
+                raise ValueError(
+                    f"Coin '{key}' does not support Electrum {protocol}"
+                )
             protocols = [protocol] + [
                 p for p in electrum_protocols if p != protocol
-            ] + ["bitcore"]
+            ]
+            if coin_config.BITCORE_API:
+                protocols.append("bitcore")
 
         else:
-            if network_config.electrum_servers:
-                protocols = electrum_protocols + ["bitcore"]
-            elif network_config.bitcore_api:
-                protocols = ["bitcore"] + electrum_protocols
+            if coin_config.SERVERS:
+                protocols = electrum_protocols.copy()
+                if coin_config.BITCORE_API:
+                    protocols.append("bitcore")
+            elif coin_config.BITCORE_API:
+                protocols = ["bitcore"]
             else:
                 raise ValueError(
                     f"Coin '{key}' has no Electrum servers or Bitcore API"
                 )
 
-        self.protocols[key] = protocols
-        self._switch_locks[key] = asyncio.Lock()
-
         client = self._create_client(
             key,
-            network_config,
+            coin_config,
             protocols[0]
         )
 
+        self.protocols[key] = protocols
+        self.coin_configs[key] = coin_config
+        self._switch_locks[key] = asyncio.Lock()
         self.clients[key] = client
 
         return client
 
-    def _create_client(self, coin, network_config, protocol):
-        if protocol == "lightwalletd":
-            from .clients.lightwalletd import LightwalletdClient
-
-            servers = network_config.lightwalletd_endpoints
-            if not servers:
-                raise ValueError(f"Coin '{coin}' has no Lightwalletd servers")
-
-            endpoint = urlsplit(f"//{servers[0]}")
-            if not endpoint.hostname:
-                raise ValueError(
-                    f"Invalid Lightwalletd server for coin '{coin}'"
-                )
-
-            client = LightwalletdClient(
-                endpoint.hostname,
-                endpoint.port or 9067,
-                proto_package=network_config.lightwalletd_proto_package,
-            )
-
-        elif protocol in ("tcp", "ssl", "wss", "ws"):
-            if not network_config.electrum_servers:
+    def _create_client(self, coin, coin_config, protocol):
+        if protocol in ("tcp", "ssl", "wss"):
+            if not coin_config.SERVERS:
                 raise ValueError(f"Coin '{coin}' has no Electrum servers")
-        
-            client = ElectrumClient(network_config, protocol=protocol)
-        
+
+            client = ElectrumClient(coin_config, protocol=protocol)
+
         elif protocol == "bitcore":
-            if not network_config.bitcore_api:
+            if not coin_config.BITCORE_API:
                 raise ValueError(f"Coin '{coin}' has no Bitcore API")
-        
-            client = BitcoreClient(network_config)
+
+            client = BitcoreClient(coin_config)
 
         else:
             raise ValueError(f"Unknown protocol: {protocol}")
 
-        client.on_status = lambda status, coin=coin: (
-            self._on_status(coin, status)
+        client.on_status = lambda status, coin=coin, client=client: (
+            self._route_status(coin, client, status)
         )
 
-        client.on_block_events = lambda data, coin=coin: (
-            self._on_notification(coin, data)
+        client.on_block_events = lambda data, coin=coin, client=client: (
+            self._route_notification(coin, client, data)
         )
 
-        client.on_address_events = lambda data, coin=coin: (
-            self._on_notification(coin, data)
+        client.on_address_events = lambda data, coin=coin, client=client: (
+            self._route_notification(coin, client, data)
         )
 
         return client
 
+    async def _route_status(self, coin, client, status):
+        if self.clients.get(coin) is client:
+            await self._on_status(coin, status)
+
+    async def _route_notification(self, coin, client, data):
+        if self.clients.get(coin) is client:
+            await self._on_notification(coin, data)
+
     async def _on_status(self, coin, status):
+        if self._last_status.get(coin) == status:
+            return
+        self._last_status[coin] = status
         if self.on_status:
             data = {
                 "coin": coin,
                 "status": status,
             }
-            await self.on_status(data)
+            try:
+                result = self.on_status(data)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:
+                logger.exception("Status callback failed for %s", coin)
+
+    def _notification_key(self, coin, data):
+        kind = "block" if "block" in data else "tx" if "tx" in data else None
+        if kind is None:
+            return None
+        value = data[kind]
+        identity = value.get("hash") if kind == "block" else value.get("txid")
+        if identity:
+            address = value.get("address") if kind == "tx" else None
+            stable_value = (kind, identity, address)
+        else:
+            stable_value = (
+                kind,
+                json.dumps(data, sort_keys=True, separators=(",", ":"), default=str),
+            )
+        serialized = json.dumps(stable_value, separators=(",", ":"))
+        digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+        return coin, digest
 
     async def _on_notification(self, coin, data):
+        key = self._notification_key(coin, data)
+        if key is not None and key in self._seen_notifications:
+            self._seen_notifications.move_to_end(key)
+            return
+        if key is not None:
+            self._seen_notifications[key] = None
+            if len(self._seen_notifications) > self._notification_cache_size:
+                self._seen_notifications.popitem(last=False)
+
+        data = dict(data)
         if "block" in data:
-            data["block"]["coin"] = coin
+            data["block"] = dict(data["block"], coin=coin)
 
             if self.on_block_events:
-                await self.on_block_events(data)
+                try:
+                    result = self.on_block_events(data)
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception:
+                    logger.exception("Block notification callback failed for %s", coin)
 
         elif "tx" in data:
-            data["tx"]["coin"] = coin
+            data["tx"] = dict(data["tx"], coin=coin)
 
             if self.on_address_events:
-                await self.on_address_events(data)
+                try:
+                    result = self.on_address_events(data)
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception:
+                    logger.exception(
+                        "Address notification callback failed for %s",
+                        coin,
+                    )
 
     def get(self, coin):
-        key = coin.strip().lower()
+        key = get_coin(coin).ID
 
         if key not in self.clients:
             raise ValueError(
@@ -173,7 +200,7 @@ class ClientManager:
         return self.clients[key]
 
     async def connect(self, coin):
-        key = coin.strip().lower()
+        key = get_coin(coin).ID
 
         if key not in self.clients:
             raise ValueError(
@@ -185,7 +212,7 @@ class ClientManager:
 
     async def _connect_with_fallback(self, coin):
         protocols = self.protocols[coin]
-        network_config = self._network_configs[coin]
+        coin_config = self.coin_configs[coin]
 
         current = self.clients.get(coin)
         current_protocol = self._get_protocol(current)
@@ -199,29 +226,39 @@ class ClientManager:
         last_error = None
 
         for protocol in ordered:
+            client = None
+            previous_client = self.clients.get(coin)
             try:
                 if self._get_protocol(current) == protocol:
                     client = current
                 else:
                     client = self._create_client(
                         coin,
-                        network_config,
+                        coin_config,
                         protocol
                     )
 
-                await client.connect()
-
                 self.clients[coin] = client
+                await client.connect()
 
                 return client
 
             except Exception as e:
                 last_error = e
 
-                try:
-                    await client.close()
-                except Exception:
-                    pass
+                if client is not None:
+                    try:
+                        await client.close()
+                    except Exception:
+                        logger.exception(
+                            "Failed to clean up %s client after connection error",
+                            coin,
+                        )
+                if self.clients.get(coin) is client:
+                    if previous_client is None:
+                        self.clients.pop(coin, None)
+                    else:
+                        self.clients[coin] = previous_client
 
         raise ConnectionError(
             f"Unable to connect to {coin} using "
@@ -244,13 +281,10 @@ class ClientManager:
             await self.connect(coin)
 
         except Exception as e:
-            await self._on_status(
-                coin,
-                f"connection_failed: {e}"
-            )
+            logger.warning("Unable to connect client for %s: %s", coin, e)
 
     async def switch(self, coin):
-        key = coin.strip().lower()
+        key = get_coin(coin).ID
 
         if key not in self.clients:
             raise ValueError(
@@ -274,7 +308,7 @@ class ClientManager:
                     f"No alternative protocol available for {key}"
                 )
 
-            network_config = self._network_configs[key]
+            coin_config = self.coin_configs[key]
 
             last_error = None
 
@@ -284,19 +318,20 @@ class ClientManager:
                 try:
                     client = self._create_client(
                         key,
-                        network_config,
+                        coin_config,
                         protocol
                     )
 
+                    self.clients[key] = client
                     await client.connect()
 
-                    old_client = self.clients[key]
-                    self.clients[key] = client
-
                     try:
-                        await old_client.close()
+                        await current.close()
                     except Exception:
-                        pass
+                        logger.exception(
+                            "Failed to clean up previous client for %s",
+                            key,
+                        )
 
                     return client
 
@@ -304,10 +339,17 @@ class ClientManager:
                     last_error = e
 
                     if client:
+                        if self.clients.get(key) is client:
+                            self.clients[key] = current
                         try:
                             await client.close()
                         except Exception:
-                            pass
+                            logger.exception(
+                                "Failed to clean up switched client for %s",
+                                key,
+                            )
+                    if current.is_connected():
+                        await self._on_status(key, "connected")
 
             raise ConnectionError(
                 f"Unable to switch {key} from "
@@ -315,25 +357,44 @@ class ClientManager:
             ) from last_error
 
     async def reconnect(self, coin):
-        key = coin.strip().lower()
+        key = get_coin(coin).ID
 
+        if key not in self.clients:
+            raise ValueError(f"Coin is not registered: {coin}")
         async with self._switch_locks[key]:
             client = self.clients[key]
-
             try:
-                await client.close()
+                await client.reconnect()
+                return client
             except Exception:
-                pass
-
-            return await self._connect_with_fallback(key)
+                logger.warning(
+                    "Client reconnect failed for %s; trying protocol fallback",
+                    key,
+                    exc_info=True,
+                )
+                try:
+                    await client.close()
+                except Exception:
+                    logger.exception(
+                        "Failed to clean up %s client after reconnect error",
+                        key,
+                    )
+                return await self._connect_with_fallback(key)
 
     async def disconnect(self, coin):
         client = self.get(coin)
         await client.close()
 
     async def disconnect_all(self):
-        for client in self.clients.values():
-            await client.close()
+        results = await asyncio.gather(
+            *(client.close() for client in self.clients.values()),
+            return_exceptions=True,
+        )
+        errors = [result for result in results if isinstance(result, Exception)]
+        if errors:
+            raise RuntimeError(
+                f"Failed to close {len(errors)} client(s)"
+            ) from errors[0]
 
     def is_connected(self, coin=None):
         if coin is None:
@@ -345,13 +406,10 @@ class ClientManager:
         client = self.get(coin)
 
         if isinstance(client, ElectrumClient):
-            return client._connected.is_set()
+            return client.is_connected()
 
         if isinstance(client, BitcoreClient):
-            return client._connected.is_set()
-
-        if getattr(client, "protocol", None) == "lightwalletd":
-            return client.connected
+            return client.is_connected()
 
         return False
 
@@ -362,24 +420,19 @@ class ClientManager:
         if isinstance(client, BitcoreClient):
             return "bitcore"
 
-        if getattr(client, "protocol", None) == "lightwalletd":
-            return "lightwalletd"
-
         return None
 
     def get_protocol(self, coin):
         return self._get_protocol(self.get(coin))
 
-    def set_network(self, coin, network="mainnet"):
-        if coin.strip().lower() not in self.coin_configs:
-            raise ConfigurationError(f"unknown coin: {coin}")
-        return set_active_network(coin, network)
-
     def __getitem__(self, coin):
         return self.get(coin)
 
     def __contains__(self, coin):
-        return coin.strip().lower() in self.clients
+        try:
+            return get_coin(coin).ID in self.clients
+        except (TypeError, ValueError):
+            return False
 
     def __len__(self):
         return len(self.clients)

@@ -10,7 +10,6 @@ endpoints, including history, transaction retrieval, and failure handling.
 The shared Bitcore client normalizes an explicit `404 Address not found` as
 empty history, rejects invalid history limits and malformed response shapes
 explicitly, and normalizes a missing transaction to `None`. Other HTTP failures
-propagate rather than being represented as successful responses.
 
 ## Findings and compatibility status
 
@@ -20,8 +19,8 @@ Socket.IO bounded checks succeeded, but no known Flux transaction was
 retrieved. Gemlink, Zclassic, Zero, and ZeroClassic REST checks returned
 bounded empty histories; Socket.IO outcomes varied (HTTP 400/404 or successful
 calls). KomodoClassic endpoints timed out. These do not imply all features
-are Verified: per-network statuses and known-transaction evidence are in the
-[historical compatibility record](coin-registry-compatibility-audit.md).
+are Verified: per-network configuration and verification status are summarized
+in the [coin registry report](coin-registry-and-network-compatibility.md).
 
 ## Limitations and verification
 
@@ -31,12 +30,11 @@ Only BitcoinZ had the cited known transaction retrieval check.
 
 Bounded probes were read-only and used ephemeral addresses. Endpoint failures
 are marked Unavailable rather than attributed to the implementation. Refer to
-the [historical compatibility record](coin-registry-compatibility-audit.md)
-for exact statuses and test results.
+the [coin registry report](coin-registry-and-network-compatibility.md) for
+current configuration shape and verification limits.
 
 ## References and provenance
 
 Endpoint declarations are in the per-coin JSON under
-[`src/coins/`](../src/coins/). The original bounded REST and Socket.IO results
-and test record are retained in the
-[historical compatibility record](coin-registry-compatibility-audit.md).
+[`src/coins/`](../src/coins/). Bounded REST and Socket.IO checks are summarized
+in this report; endpoint availability can change over time.

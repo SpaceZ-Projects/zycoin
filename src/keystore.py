@@ -1,28 +1,41 @@
+#!/usr/bin/env python2
+# -*- mode: python -*-
+#
+# Electrum - lightweight Bitcoin client
+# Copyright (C) 2016  The Electrum developers
+#
+# Permission is hereby granted, free of charge, to any person
+# obtaining a copy of this software and associated documentation files
+# (the "Software"), to deal in the Software without restriction,
+# including without limitation the rights to use, copy, modify, merge,
+# publish, distribute, sublicense, and/or sell copies of the Software,
+# and to permit persons to whom the Software is furnished to do so,
+# subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be
+# included in all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+# BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+# ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+# CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
 
+from unicodedata import normalize
 from .crypto import *
-from .coins import (
-    CoinNetworkConfig,
-    ConfigurationError,
-    get_active_network,
-    get_coin_network,
-)
-from .mnemonic import mnemonic_to_seed, validate_mnemonic
+from .coin_loader import CoinConfig
+from .util import hfu
+from .mnemonic import Mnemonic, load_wordlist, seed_type
 
-is_seed = validate_mnemonic
-
-
-def _network_for_data(data, network=None):
-    if network is not None:
-        if not isinstance(network, CoinNetworkConfig):
-            raise TypeError("wallet network must be a loaded coin network config")
-        return network
-    coin_id = data.get("coin_id")
-    network_id = data.get("network_id")
-    if not coin_id or not network_id:
-        return get_active_network()
-    return get_coin_network(coin_id, network_id)
+is_seed = lambda x: bool(seed_type(x))
 
 class KeyStore():
+
+    def __init__(self, coin: CoinConfig = DEFAULT_COIN):
+        self.coin = coin
 
     def has_seed(self):
         return False
@@ -69,8 +82,8 @@ class KeyStore():
 
 class Software_KeyStore(KeyStore):
 
-    def __init__(self):
-        KeyStore.__init__(self)
+    def __init__(self, coin: CoinConfig = DEFAULT_COIN):
+        KeyStore.__init__(self, coin)
 
     def may_have_password(self):
         return not self.is_watching_only()
@@ -103,11 +116,9 @@ class Software_KeyStore(KeyStore):
 class Imported_KeyStore(Software_KeyStore):
     # keystore for imported private keys
 
-    def __init__(self, d):
-        Software_KeyStore.__init__(self)
-        self.network = _network_for_data(d)
+    def __init__(self, d, coin: CoinConfig = DEFAULT_COIN):
+        Software_KeyStore.__init__(self, coin)
         self.keypairs = d.get('keypairs', {})
-        self._password_protected = bool(d.get("password_protected", False))
 
     def is_deterministic(self):
         return False
@@ -116,14 +127,9 @@ class Imported_KeyStore(Software_KeyStore):
         return None
 
     def dump(self):
-        if self.keypairs and not self._password_protected:
-            raise ValueError("imported private keys must be encrypted before saving")
         return {
             'type': 'imported',
             'keypairs': self.keypairs,
-            'coin_id': self.network.coin_id,
-            'network_id': self.network.network_id,
-            'password_protected': self._password_protected,
         }
 
     def can_import(self):
@@ -134,23 +140,16 @@ class Imported_KeyStore(Software_KeyStore):
         self.get_private_key(pubkey, password)
 
     def import_privkey(self, sec, password):
-        if not password:
-            raise ValueError("a non-empty wallet password is required")
-        txin_type, privkey, compressed = deserialize_privkey(
-            sec, self.network
-        )
+        txin_type, privkey, compressed = deserialize_privkey(sec, self.coin)
         pubkey = public_key_from_private_key(privkey, compressed)
         # re-serialize the key so the internal storage format is consistent
         serialized_privkey = serialize_privkey(
-            privkey, compressed, txin_type, internal_use=True,
-            net=self.network,
-        )
+            privkey, compressed, txin_type, internal_use=True, coin=self.coin)
         # NOTE: if the same pubkey is reused for multiple addresses (script types),
         # there will only be one pubkey-privkey pair for it in self.keypairs,
         # and the privkey will encode a txin_type but that txin_type cannot be trusted.
         # Removing keys complicates this further.
         self.keypairs[pubkey] = pw_encode(serialized_privkey, password)
-        self._password_protected = True
         return txin_type, pubkey
 
     def delete_imported_key(self, key):
@@ -158,9 +157,7 @@ class Imported_KeyStore(Software_KeyStore):
 
     def get_private_key(self, pubkey, password):
         sec = pw_decode(self.keypairs[pubkey], password)
-        txin_type, privkey, compressed = deserialize_privkey(
-            sec, self.network
-        )
+        txin_type, privkey, compressed = deserialize_privkey(sec, self.coin)
         # this checks the password
         if pubkey != public_key_from_private_key(privkey, compressed):
             raise Exception("")
@@ -171,7 +168,7 @@ class Imported_KeyStore(Software_KeyStore):
             if x_pubkey in self.keypairs.keys():
                 return x_pubkey
         elif x_pubkey[0:2] == 'fd':
-            addr = script_to_address(x_pubkey[2:])
+            addr = script_to_address(x_pubkey[2:], coin=self.coin)
             if addr in self.addresses:
                 return self.addresses[addr].get('pubkey')
 
@@ -183,14 +180,13 @@ class Imported_KeyStore(Software_KeyStore):
             b = pw_decode(v, old_password)
             c = pw_encode(b, new_password)
             self.keypairs[k] = c
-        self._password_protected = bool(new_password)
 
 
 
 class Deterministic_KeyStore(Software_KeyStore):
 
-    def __init__(self, d):
-        Software_KeyStore.__init__(self)
+    def __init__(self, d, coin: CoinConfig = DEFAULT_COIN):
+        Software_KeyStore.__init__(self, coin)
         self.seed = d.get('seed', '')
         self.passphrase = d.get('passphrase', '')
 
@@ -240,17 +236,17 @@ class Xpub:
                 self.xpub,
                 "",
                 "/%d" % for_change,
-                net=self.network,
+                coin=self.coin,
             )
             if for_change:
                 self.xpub_change = xpub
             else:
                 self.xpub_receive = xpub
-        return self.get_pubkey_from_xpub(xpub, (n,), net=self.network)
+        return self.get_pubkey_from_xpub(xpub, (n,), coin=self.coin)
 
     @classmethod
-    def get_pubkey_from_xpub(self, xpub, sequence, *, net=None):
-        _, _, _, _, c, cK = deserialize_xpub(xpub, net=net)
+    def get_pubkey_from_xpub(cls, xpub, sequence, coin=DEFAULT_COIN):
+        _, _, _, _, c, cK = deserialize_xpub(xpub, coin=coin)
         for i in sequence:
             cK, c = CKD_pub(cK, c, i)
         return bh2u(cK)
@@ -285,41 +281,20 @@ class Xpub:
 
 class BIP32_KeyStore(Deterministic_KeyStore, Xpub):
 
-    def __init__(self, d):
+    def __init__(self, d, coin: CoinConfig = DEFAULT_COIN):
         Xpub.__init__(self)
-        Deterministic_KeyStore.__init__(self, d)
-        if self.seed and d.get("mnemonic_format") != "bip39":
-            raise ConfigurationError(
-                "wallet seed is not marked as a 24-word BIP-39 phrase"
-            )
-        self.network = _network_for_data(d)
+        Deterministic_KeyStore.__init__(self, d, coin)
         self.xpub = d.get('xpub')
         self.xprv = d.get('xprv')
-        self._password_protected = bool(d.get("password_protected", False))
-
-    def get_seed(self, password):
-        seed = Deterministic_KeyStore.get_seed(self, password)
-        if not validate_mnemonic(seed):
-            raise ValueError("stored recovery phrase is not valid 24-word BIP-39")
-        return seed
 
     def format_seed(self, seed):
-        if not validate_mnemonic(seed):
-            raise ValueError("wallet recovery phrase must be valid 24-word BIP-39")
         return ' '.join(seed.split())
 
     def dump(self):
-        if (self.seed or self.xprv) and not self._password_protected:
-            raise ValueError("recovery phrases and private keys must be encrypted before saving")
         d = Deterministic_KeyStore.dump(self)
         d['type'] = 'bip32'
         d['xpub'] = self.xpub
         d['xprv'] = self.xprv
-        if self.seed:
-            d["mnemonic_format"] = "bip39"
-        d['coin_id'] = self.network.coin_id
-        d['network_id'] = self.network.network_id
-        d["password_protected"] = self._password_protected
         return d
 
     def get_master_private_key(self, password):
@@ -328,8 +303,8 @@ class BIP32_KeyStore(Deterministic_KeyStore, Xpub):
     def check_password(self, password):
         xprv = pw_decode(self.xprv, password)
         if (
-            deserialize_xprv(xprv, net=self.network)[4]
-            != deserialize_xpub(self.xpub, net=self.network)[4]
+            deserialize_xprv(xprv, coin=self.coin)[4]
+            != deserialize_xpub(self.xpub, coin=self.coin)[4]
         ):
             raise Exception("")
 
@@ -346,77 +321,221 @@ class BIP32_KeyStore(Deterministic_KeyStore, Xpub):
         if self.xprv is not None:
             b = pw_decode(self.xprv, old_password)
             self.xprv = pw_encode(b, new_password)
-        self._password_protected = bool(new_password)
 
     def is_watching_only(self):
         return self.xprv is None
 
     def add_xprv(self, xprv):
         self.xprv = xprv
-        self.xpub = xpub_from_xprv(xprv, net=self.network)
+        self.xpub = xpub_from_xprv(xprv, coin=self.coin)
 
     def add_xprv_from_seed(self, bip32_seed, xtype, derivation):
-        xprv, xpub = bip32_root(bip32_seed, xtype, net=self.network)
+        xprv, xpub = bip32_root(bip32_seed, xtype, coin=self.coin)
         xprv, xpub = bip32_private_derivation(
             xprv,
             "m/",
             derivation,
-            net=self.network,
+            coin=self.coin,
         )
         self.add_xprv(xprv)
 
     def get_private_key(self, sequence, password):
         xprv = self.get_master_private_key(password)
-        _, _, _, _, c, k = deserialize_xprv(xprv, net=self.network)
+        _, _, _, _, c, k = deserialize_xprv(xprv, coin=self.coin)
         pk = bip32_private_key(sequence, k, c)
         return pk, True
 
 
 
-def bip39_to_seed(mnemonic, passphrase=""):
-    return mnemonic_to_seed(mnemonic, passphrase)
+class Old_KeyStore(Deterministic_KeyStore):
+
+    def __init__(self, d, coin: CoinConfig = DEFAULT_COIN):
+        Deterministic_KeyStore.__init__(self, d, coin)
+        self.mpk = d.get('mpk')
+
+    def get_hex_seed(self, password):
+        return pw_decode(self.seed, password).encode('utf8')
+
+    def dump(self):
+        d = Deterministic_KeyStore.dump(self)
+        d['mpk'] = self.mpk
+        d['type'] = 'old'
+        return d
+
+    def add_seed(self, seedphrase):
+        Deterministic_KeyStore.add_seed(self, seedphrase)
+        s = self.get_hex_seed(None)
+        self.mpk = self.mpk_from_seed(s)
+
+    def add_master_public_key(self, mpk):
+        self.mpk = mpk
+
+    def format_seed(self, seed):
+        from . import old_mnemonic, mnemonic
+        seed = mnemonic.normalize_text(seed)
+        # see if seed was entered as hex
+        if seed:
+            try:
+                bfh(seed)
+                return str(seed)
+            except Exception:
+                pass
+        words = seed.split()
+        seed = old_mnemonic.mn_decode(words)
+        if not seed:
+            raise Exception("Invalid seed")
+        return seed
+
+    def get_seed(self, password):
+        from . import old_mnemonic
+        s = self.get_hex_seed(password)
+        return ' '.join(old_mnemonic.mn_encode(s))
+
+    @classmethod
+    def mpk_from_seed(klass, seed):
+        secexp = klass.stretch_key(seed)
+        master_private_key = ecdsa.SigningKey.from_secret_exponent(secexp, curve = SECP256k1)
+        master_public_key = master_private_key.get_verifying_key().to_string()
+        return bh2u(master_public_key)
+
+    @classmethod
+    def stretch_key(self, seed):
+        x = seed
+        for i in range(100000):
+            x = hashlib.sha256(x + seed).digest()
+        return ecdsa.util.string_to_number(x)
+
+    @classmethod
+    def get_sequence(self, mpk, for_change, n):
+        return ecdsa.util.string_to_number(Hash(("%d:%d:"%(n, for_change)).encode('ascii') + bfh(mpk)))
+
+    @classmethod
+    def get_pubkey_from_mpk(self, mpk, for_change, n):
+        z = self.get_sequence(mpk, for_change, n)
+        master_public_key = ecdsa.VerifyingKey.from_string(bfh(mpk), curve = SECP256k1)
+        pubkey_point = master_public_key.pubkey.point + z*SECP256k1.generator
+        public_key2 = ecdsa.VerifyingKey.from_public_point(pubkey_point, curve = SECP256k1)
+        return '04' + bh2u(public_key2.to_string())
+
+    def derive_pubkey(self, for_change, n):
+        return self.get_pubkey_from_mpk(self.mpk, for_change, n)
+
+    def get_private_key_from_stretched_exponent(self, for_change, n, secexp):
+        order = generator_secp256k1.order()
+        secexp = (secexp + self.get_sequence(self.mpk, for_change, n)) % order
+        pk = ecdsa.util.number_to_string(secexp, generator_secp256k1.order())
+        return pk
+
+    def get_private_key(self, sequence, password):
+        seed = self.get_hex_seed(password)
+        self.check_seed(seed)
+        for_change, n = sequence
+        secexp = self.stretch_key(seed)
+        pk = self.get_private_key_from_stretched_exponent(for_change, n, secexp)
+        return pk, False
+
+    def check_seed(self, seed):
+        secexp = self.stretch_key(seed)
+        master_private_key = ecdsa.SigningKey.from_secret_exponent( secexp, curve = SECP256k1 )
+        master_public_key = master_private_key.get_verifying_key().to_string()
+        if master_public_key != bfh(self.mpk):
+            print('invalid password (mpk)', self.mpk, bh2u(master_public_key))
+            raise Exception("")
+
+    def check_password(self, password):
+        seed = self.get_hex_seed(password)
+        self.check_seed(seed)
+
+    def get_master_public_key(self):
+        return self.mpk
+
+    def get_xpubkey(self, for_change, n):
+        s = ''.join(map(lambda x: int_to_hex(x,2), (for_change, n)))
+        return 'fe' + self.mpk + s
+
+    @classmethod
+    def parse_xpubkey(self, x_pubkey):
+        assert x_pubkey[0:2] == 'fe'
+        pk = x_pubkey[2:]
+        mpk = pk[0:128]
+        dd = pk[128:]
+        s = []
+        while dd:
+            n = int(rev_hex(dd[0:4]), 16)
+            dd = dd[4:]
+            s.append(n)
+        assert len(s) == 2
+        return mpk, s
+
+    def get_pubkey_derivation(self, x_pubkey):
+        if x_pubkey[0:2] != 'fe':
+            return
+        mpk, derivation = self.parse_xpubkey(x_pubkey)
+        if self.mpk != mpk:
+            return
+        return derivation
+
+    def update_password(self, old_password, new_password):
+        self.check_password(old_password)
+        if new_password == '':
+            new_password = None
+        if self.has_seed():
+            decoded = pw_decode(self.seed, old_password)
+            self.seed = pw_encode(decoded, new_password)
 
 
+def bip39_normalize_passphrase(passphrase):
+    return normalize('NFKD', passphrase or '')
+
+def bip39_to_seed(mnemonic, passphrase):
+    import pbkdf2, hashlib, hmac
+    PBKDF2_ROUNDS = 2048
+    mnemonic = normalize('NFKD', ' '.join(mnemonic.split()))
+    passphrase = bip39_normalize_passphrase(passphrase)
+    return pbkdf2.PBKDF2(mnemonic, 'mnemonic' + passphrase,
+                         iterations = PBKDF2_ROUNDS, macmodule = hmac,
+                         digestmodule = hashlib.sha512).read(64)
+
+# returns tuple (is_checksum_valid, is_wordlist_valid)
 def bip39_is_checksum_valid(mnemonic):
-    """Return checksum validity and whether every token is in the wordlist."""
-    from .mnemonic import _wordlist
-
-    if not isinstance(mnemonic, str):
-        return False, False
-    words = mnemonic.split()
-    word_set = set(_wordlist())
-    valid_words = all(word in word_set for word in words)
-    return validate_mnemonic(mnemonic), valid_words
-
+    words = [ normalize('NFKD', word) for word in mnemonic.split() ]
+    words_len = len(words)
+    wordlist = load_wordlist("english.txt")
+    n = len(wordlist)
+    checksum_length = 11*words_len//33
+    entropy_length = 32*checksum_length
+    i = 0
+    words.reverse()
+    while words:
+        w = words.pop()
+        try:
+            k = wordlist.index(w)
+        except ValueError:
+            return False, False
+        i = i*n + k
+    if words_len not in [12, 15, 18, 21, 24]:
+        return False, True
+    entropy = i >> checksum_length
+    checksum = i % 2**checksum_length
+    h = '{:x}'.format(entropy)
+    while len(h) < entropy_length/4:
+        h = '0'+h
+    b = bytearray.fromhex(h)
+    hashed = int(hfu(hashlib.sha256(b).digest()), 16)
+    calculated_checksum = hashed >> (256 - checksum_length)
+    return checksum == calculated_checksum, True
 
 def from_bip39_seed(
     seed,
     passphrase,
     derivation,
-    coin,
-    network="mainnet",
-    *,
-    password=None,
+    coin: CoinConfig = DEFAULT_COIN,
 ):
-    if password is not None and (
-        not isinstance(password, str) or not password
-    ):
-        raise ValueError("a non-empty wallet password is required")
-    network_config = get_coin_network(coin, network)
-    keystore = BIP32_KeyStore({
-        "coin_id": network_config.coin_id,
-        "network_id": network_config.network_id,
-    })
-    keystore.add_seed(seed)
-    keystore.passphrase = passphrase
-    keystore.add_xprv_from_seed(
-        mnemonic_to_seed(seed, passphrase),
-        xtype_from_derivation(derivation),
-        derivation,
-    )
-    if password is not None:
-        keystore.update_password(None, password)
-    return keystore
+    k = BIP32_KeyStore({}, coin=coin)
+    bip32_seed = bip39_to_seed(seed, passphrase)
+    xtype = xtype_from_derivation(derivation)
+    k.add_xprv_from_seed(bip32_seed, xtype, derivation)
+    return k
 
 
 def xtype_from_derivation(derivation):
@@ -438,24 +557,27 @@ def parse_xpubkey(x_pubkey):
     return BIP32_KeyStore.parse_xpubkey(x_pubkey)
 
 
-def xpubkey_to_address(x_pubkey, network=None):
+def xpubkey_to_address(x_pubkey, coin=DEFAULT_COIN):
     if x_pubkey[0:2] == 'fd':
-        address = script_to_address(x_pubkey[2:], net=network)
+        address = script_to_address(x_pubkey[2:], coin=coin)
         return x_pubkey, address
     if x_pubkey[0:2] in ['02', '03', '04']:
         pubkey = x_pubkey
     elif x_pubkey[0:2] == 'ff':
         xpub, s = BIP32_KeyStore.parse_xpubkey(x_pubkey)
-        pubkey = BIP32_KeyStore.get_pubkey_from_xpub(xpub, s, net=network)
+        pubkey = BIP32_KeyStore.get_pubkey_from_xpub(xpub, s, coin=coin)
+    elif x_pubkey[0:2] == 'fe':
+        mpk, s = Old_KeyStore.parse_xpubkey(x_pubkey)
+        pubkey = Old_KeyStore.get_pubkey_from_mpk(mpk, s[0], s[1])
     else:
         raise Exception("Cannot parse pubkey. prefix: {}"
                                .format(x_pubkey[0:2]))
     if pubkey:
-        address = public_key_to_p2pkh(bfh(pubkey), network)
+        address = public_key_to_p2pkh(bfh(pubkey), coin)
     return pubkey, address
 
-def xpubkey_to_pubkey(x_pubkey, network=None):
-    pubkey, address = xpubkey_to_address(x_pubkey, network)
+def xpubkey_to_pubkey(x_pubkey, coin=DEFAULT_COIN):
+    pubkey, address = xpubkey_to_address(x_pubkey, coin)
     return pubkey
 
 hw_keystores = {}
@@ -470,7 +592,7 @@ def hardware_keystore(d):
         return constructor(d)
     raise Exception('unknown hardware type: {}'.format(hw_type))
 
-def load_keystore(storage, name):
+def load_keystore(storage, name, coin: CoinConfig = DEFAULT_COIN):
     d = storage.get(name, {})
     t = d.get('type')
     if not t:
@@ -478,13 +600,11 @@ def load_keystore(storage, name):
             'Wallet format requires update.\n'
             'Cannot find keystore for name {}'.format(name))
     if t == 'old':
-        raise ConfigurationError(
-            "legacy Electrum wallets are unsupported; use a 24-word BIP-39 phrase"
-        )
-    if t == 'imported':
-        k = Imported_KeyStore(d)
+        k = Old_KeyStore(d, coin)
+    elif t == 'imported':
+        k = Imported_KeyStore(d, coin)
     elif t == 'bip32':
-        k = BIP32_KeyStore(d)
+        k = BIP32_KeyStore(d, coin)
     elif t == 'hardware':
         k = hardware_keystore(d)
     else:
@@ -493,125 +613,113 @@ def load_keystore(storage, name):
     return k
 
 
-def is_address_list(text, network=None):
+def is_old_mpk(mpk):
+    try:
+        int(mpk, 16)
+    except:
+        return False
+    return len(mpk) == 128
+
+
+def is_address_list(text, coin: CoinConfig = DEFAULT_COIN):
     parts = text.split()
-    return bool(parts) and all(is_address(x, network) for x in parts)
+    return bool(parts) and all(is_address(x, coin) for x in parts)
 
 
-def get_private_keys(text, network=None):
+def get_private_keys(text, coin: CoinConfig = DEFAULT_COIN):
     parts = text.split('\n')
     parts = map(lambda x: ''.join(x.split()), parts)
     parts = list(filter(bool, parts))
-    if bool(parts) and all(is_private_key(x, network) for x in parts):
-        return parts
-
-
-def is_private_key_list(text, network=None):
-    return bool(get_private_keys(text, network))
-
-
-def is_private_key(text, network=None):
-    if is_xprv(text, network):
-        return True
+    if not parts:
+        return None
     try:
-        deserialize_privkey(text, network)
-        return True
+        for key in parts:
+            deserialize_privkey(key, coin)
     except Exception:
-        return False
+        return None
+    return parts
 
 
-def is_private(text, network=None):
-    return is_seed(text) or is_xprv(text, network) or is_private_key_list(text, network)
+def is_private_key_list(text, coin: CoinConfig = DEFAULT_COIN):
+    return bool(get_private_keys(text, coin))
 
 
-def is_master_key(text, network=None):
-    return is_xprv(text, network) or is_xpub(text, network)
+is_mpk = lambda x, coin=DEFAULT_COIN: is_old_mpk(x) or is_xpub(x, coin)
+is_private = lambda x, coin=DEFAULT_COIN: (
+    is_seed(x) or is_xprv(x, coin) or is_private_key_list(x, coin)
+)
+is_master_key = lambda x, coin=DEFAULT_COIN: (
+    is_old_mpk(x) or is_xprv(x, coin) or is_xpub(x, coin)
+)
+is_private_key = lambda x, coin=DEFAULT_COIN: (
+    is_xprv(x, coin) or is_private_key_list(x, coin)
+)
+is_bip32_key = lambda x, coin=DEFAULT_COIN: (
+    is_xprv(x, coin) or is_xpub(x, coin)
+)
 
 
-def is_bip32_key(text, network=None):
-    return is_xprv(text, network) or is_xpub(text, network)
+def bip44_derivation(account_id, coin: CoinConfig, bip43_purpose=44):
+    if not isinstance(coin, CoinConfig):
+        raise TypeError("coin must be a CoinConfig")
+    return "m/%d'/%d'/%d'" % (
+        bip43_purpose,
+        coin.BIP44_COIN_TYPE,
+        int(account_id),
+    )
 
-
-def bip44_derivation(account_id, coin, network="mainnet", purpose=44):
-    network_config = get_coin_network(coin, network)
-    parameters = network_config.transparent_derivation
-    coin_type = parameters.get("coin_type")
-    path_template = parameters.get("path")
-    if (
-        coin_type is None
-        or parameters.get("status") != "supported_verified_parameters"
-        or path_template is None
-    ):
-        raise ConfigurationError(
-            f"verified transparent coin type is unavailable for {coin} {network}"
-        )
-    if (
-        isinstance(account_id, bool)
-        or not isinstance(account_id, int)
-        or not 0 <= account_id < BIP32_PRIME
-    ):
-        raise ValueError("account_id must be in [0, 2^31)")
-    if isinstance(purpose, bool) or not isinstance(purpose, int) or purpose != 44:
-        raise ValueError("only the configured BIP44 purpose 44 is supported")
-    expected_template = f"m/44'/{coin_type}'/{{account}}'"
-    if path_template != expected_template:
-        raise ConfigurationError(
-            f"configured BIP44 path is inconsistent for {coin} {network}"
-        )
-    return path_template.format(account=account_id)
-
-
-def from_private_key_list(
-    text,
-    coin,
-    network="mainnet",
-    *,
-    password,
+def from_seed(
+    seed,
+    passphrase,
+    is_p2sh,
+    coin: CoinConfig = DEFAULT_COIN,
 ):
-    if not password:
-        raise ValueError("a non-empty wallet password is required")
-    network_config = get_coin_network(coin, network)
-    keystore = Imported_KeyStore({
-        "coin_id": network_config.coin_id,
-        "network_id": network_config.network_id,
-    })
-    for key in get_private_keys(text, network_config):
-        keystore.import_privkey(key, password)
+    t = seed_type(seed)
+    if t == 'old':
+        keystore = Old_KeyStore({}, coin)
+        keystore.add_seed(seed)
+    elif t in ['standard']:
+        keystore = BIP32_KeyStore({}, coin)
+        keystore.add_seed(seed)
+        keystore.passphrase = passphrase
+        bip32_seed = Mnemonic.mnemonic_to_seed(seed, passphrase)
+        der = "m/"
+        xtype = 'standard'
+        keystore.add_xprv_from_seed(bip32_seed, xtype, der)
+    else:
+        raise Exception('Unexpected seed type {}'.format(t))
     return keystore
 
+def from_private_key_list(text, coin: CoinConfig = DEFAULT_COIN):
+    keystore = Imported_KeyStore({}, coin)
+    for x in get_private_keys(text, coin):
+        keystore.import_privkey(x, None)
+    return keystore
 
-def from_xpub(xpub, coin, network="mainnet"):
-    network_config = get_coin_network(coin, network)
-    k = BIP32_KeyStore({
-        "coin_id": network_config.coin_id,
-        "network_id": network_config.network_id,
-    })
+def from_old_mpk(mpk):
+    keystore = Old_KeyStore({})
+    keystore.add_master_public_key(mpk)
+    return keystore
+
+def from_xpub(xpub, coin: CoinConfig = DEFAULT_COIN):
+    k = BIP32_KeyStore({}, coin)
     k.xpub = xpub
-    deserialize_xpub(xpub, net=network_config)
     return k
 
-
-def from_xprv(xprv, coin, network="mainnet", *, password):
-    if not password:
-        raise ValueError("a non-empty wallet password is required")
-    network_config = get_coin_network(coin, network)
-    xpub = xpub_from_xprv(xprv, net=network_config)
-    k = BIP32_KeyStore({
-        "coin_id": network_config.coin_id,
-        "network_id": network_config.network_id,
-    })
-    k.xprv = pw_encode(xprv, password)
+def from_xprv(xprv, coin: CoinConfig = DEFAULT_COIN):
+    xpub = xpub_from_xprv(xprv, coin=coin)
+    k = BIP32_KeyStore({}, coin)
+    k.xprv = xprv
     k.xpub = xpub
-    k._password_protected = True
     return k
 
-
-def from_master_key(text, coin, network="mainnet", *, password=None):
-    network_config = get_coin_network(coin, network)
-    if is_xprv(text, network_config):
-        k = from_xprv(text, coin, network, password=password)
-    elif is_xpub(text, network_config):
-        k = from_xpub(text, coin, network)
+def from_master_key(text, coin: CoinConfig = DEFAULT_COIN):
+    if is_xprv(text, coin):
+        k = from_xprv(text, coin)
+    elif is_old_mpk(text):
+        k = from_old_mpk(text)
+    elif is_xpub(text, coin):
+        k = from_xpub(text, coin)
     else:
         raise Exception('Invalid master key')
     return k

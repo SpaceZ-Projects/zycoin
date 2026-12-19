@@ -1,11 +1,14 @@
 
 import asyncio
+import inspect
 import json
+import logging
+import re
 from typing import Any, Callable, Dict, List, Optional, Set
 from urllib.parse import urlencode, urlsplit, urlunsplit
-from .errors import PermanentBroadcastRejection, is_permanent_rejection
 
 IS_WEB = False
+logger = logging.getLogger(__name__)
 
 try:
     from js import JSON, Object, Uint8Array, WebSocket, fetch
@@ -28,7 +31,6 @@ class BitcoreClient:
     expected by the Bitcore-compatible explorer endpoint.
     """
 
-    SOCKETIO_PATH = "/socket.io/?EIO=3&transport=websocket"
     SOCKETIO_EVENT_PREFIX = "42"
     ENGINEIO_OPEN_PREFIX = "0"
     ENGINEIO_PING = "2"
@@ -38,23 +40,19 @@ class BitcoreClient:
     def __init__(
         self,
         coin: Any,
-        timeout: float = 10,
+        timeout: int = 10,
         transport: str = "auto",
     ) -> None:
         if transport not in ("auto", "websocket", "polling"):
             raise ValueError(
                 "transport must be 'auto', 'websocket', or 'polling'"
             )
-        if timeout <= 0:
-            raise ValueError("timeout must be greater than zero")
 
-        if not hasattr(coin, "bitcore") or not hasattr(coin, "network_id"):
-            raise TypeError("BitcoreClient requires a loaded coin network config")
         self.coin: Any = coin
         self.height: int = 0
-        self.base_url = self._build_base_url(coin)
+        self.base_url: Optional[str] = coin.BITCORE_API.rstrip("/") if coin.BITCORE_API else None
         self.url: Optional[str] = self.base_url  # Backward-compatible public attribute.
-        self.timeout: float = timeout
+        self.timeout: int = timeout
         self.transport: str = transport
         self._active_transport: Optional[str] = None
         self._polling_sid: Optional[str] = None
@@ -81,38 +79,17 @@ class BitcoreClient:
         self._connecting: bool = False
         self._reader_task: Optional[asyncio.Task[Any]] = None
         self._keepalive_task: Optional[asyncio.Task[Any]] = None
+        self._closed = False
+        self._status: Optional[str] = None
+        self._api_available: Optional[bool] = None
+        self._websocket_rejected = False
+        self._connection_tasks: Set[asyncio.Task[Any]] = set()
 
-    @staticmethod
-    def _build_base_url(coin: Any) -> Optional[str]:
-        """Combine the explorer origin and API mount, retaining legacy URLs."""
-        api = getattr(coin, "bitcore_api", None)
-        if not api:
-            return None
-
-        api_parts = urlsplit(api)
-        if api_parts.scheme:
-            return api.rstrip("/")
-
-        explorer = getattr(coin, "bitcore_explorer", None)
-        if not explorer:
-            return api.rstrip("/")
-
-        explorer_parts = urlsplit(explorer)
-        if explorer_parts.scheme not in ("http", "https") or not explorer_parts.netloc:
-            return api.rstrip("/")
-
-        path = "/".join((
-            explorer_parts.path.strip("/"),
-            api_parts.path.strip("/"),
-        )).strip("/")
-        return urlunsplit((
-            explorer_parts.scheme,
-            explorer_parts.netloc,
-            f"/{path}" if path else "",
-            api_parts.query,
-            "",
-        )).rstrip("/")
-
+    def is_connected(self) -> bool:
+        return (
+            self._connected.is_set()
+            and self._status not in ("disconnected", "reconnecting")
+        )
 
     # HTTP
 
@@ -141,26 +118,30 @@ class BitcoreClient:
         session = self._get_http_session()
 
         if IS_WEB:
-            options = Object.fromEntries([
-                ["method", method],
-                ["headers", Object.fromEntries([
-                    ["Content-Type", "application/json"],
-                ])],
-            ])
+            try:
+                options = Object.fromEntries([
+                    ["method", method],
+                    ["headers", Object.fromEntries([
+                        ["Content-Type", "application/json"],
+                    ])],
+                ])
 
-            if method != "GET" and data is not None:
-                options["body"] = JSON.stringify(data)
+                if method != "GET" and data is not None:
+                    options["body"] = JSON.stringify(data)
 
-            response = await session(url, options)
+                response = await session(url, options)
+                if not response.ok:
+                    body = await response.text()
+                    raise RuntimeError(
+                        f"HTTP {response.status}: {body}"
+                    )
 
-            if not response.ok:
-                body = await response.text()
-                raise RuntimeError(
-                    f"HTTP {response.status}: {body}"
-                )
-
-            result = await response.json()
-            return result.to_py()
+                result = (await response.json()).to_py()
+                await self._api_request_succeeded()
+                return result
+            except Exception as exc:
+                await self._api_request_failed(exc)
+                raise
 
         try:
             async with session.request(
@@ -176,19 +157,35 @@ class BitcoreClient:
                     )
 
                 if not body:
+                    await self._api_request_succeeded()
                     return {}
 
-                return json.loads(body)
-
-        except asyncio.TimeoutError as exc:
-            raise TimeoutError(
-                f"Bitcore API request timed out: {method} {url}"
-            ) from exc
+                result = json.loads(body)
+                await self._api_request_succeeded()
+                return result
 
         except aiohttp.ClientError as exc:
-            raise ConnectionError(
+            error = ConnectionError(
                 f"Bitcore API connection failed: {exc}"
-            ) from exc
+            )
+            await self._api_request_failed(error)
+            raise error from exc
+        except Exception as exc:
+            await self._api_request_failed(exc)
+            raise
+
+    async def _api_request_succeeded(self) -> None:
+        self._api_available = True
+        await self._notify_transport_connected()
+
+    async def _api_request_failed(self, error: Exception) -> None:
+        self._api_available = False
+        logger.error("Bitcore HTTP API request failed: %s", error)
+        await self._notify_status("disconnected")
+
+    async def _notify_transport_connected(self) -> None:
+        if self._connected.is_set() and self._api_available is not False:
+            await self._notify_status("connected")
 
     async def get(self, endpoint: str) -> Any:
         """Perform a GET request."""
@@ -246,9 +243,7 @@ class BitcoreClient:
         if base.scheme not in ("http", "https"):
             return None
 
-        socket_path = getattr(self.coin, "bitcore_socket_path", None)
-        if not socket_path:
-            socket_path = urlsplit(self.SOCKETIO_PATH).path
+        socket_path = self.coin.BITCORE_SOCKET_PATH
         socket_path = "/" + socket_path.lstrip("/")
         params = {
             "EIO": "3",
@@ -257,11 +252,7 @@ class BitcoreClient:
         if sid:
             params["sid"] = sid
 
-        scheme = (
-            ("wss" if base.scheme == "https" else "ws")
-            if transport == "websocket"
-            else base.scheme
-        )
+        scheme = "wss" if base.scheme == "https" else "ws"
         return urlunsplit((
             scheme,
             base.netloc,
@@ -299,13 +290,14 @@ class BitcoreClient:
         if self._connecting:
             return
 
+        self._closed = False
         self._connecting = True
         self._connected.clear()
 
         try:
             await self._notify_status("connecting")
 
-            if self.transport != "polling":
+            if self.transport != "polling" and not self._websocket_rejected:
                 websocket_url = self._build_websocket_url()
                 if not websocket_url:
                     raise RuntimeError("Bitcore WebSocket URL is not configured")
@@ -321,13 +313,26 @@ class BitcoreClient:
                     await self._close_websocket()
                     if self.transport == "websocket":
                         raise
-                    print(
-                        "Bitcore WebSocket connection failed; "
-                        f"trying polling: {exc}"
-                    )
+                    if self._is_websocket_http_400(exc):
+                        if not self._websocket_rejected:
+                            logger.warning(
+                                "Bitcore WebSocket was rejected with HTTP 400; "
+                                "using HTTP polling for this client"
+                            )
+                        self._websocket_rejected = True
+                    else:
+                        logger.warning(
+                            "Bitcore WebSocket connection failed; "
+                            "trying polling: %s",
+                            exc,
+                        )
 
             await self._connect_polling()
 
+        except asyncio.CancelledError:
+            self._connected.clear()
+            await self._notify_status("disconnected")
+            raise
         except Exception:
             self._connected.clear()
             await self._notify_status("disconnected")
@@ -335,6 +340,16 @@ class BitcoreClient:
 
         finally:
             self._connecting = False
+
+    @staticmethod
+    def _is_websocket_http_400(error: Exception) -> bool:
+        response = getattr(error, "response", None)
+        status = getattr(response, "status_code", None)
+        if status is None:
+            status = getattr(error, "status_code", None)
+        return status == 400 or bool(
+            re.search(r"HTTP\s+400\b", str(error), re.IGNORECASE)
+        )
 
     async def _close_websocket(self) -> None:
         """Close a partially established WebSocket before trying polling."""
@@ -347,7 +362,7 @@ class BitcoreClient:
             else:
                 await self.ws.close()
         except Exception:
-            pass
+            logger.debug("Error closing Bitcore WebSocket", exc_info=True)
         finally:
             self.ws = None
 
@@ -358,7 +373,9 @@ class BitcoreClient:
 
         if self._polling_session is None or self._polling_session.closed:
             self._polling_session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=None),
+                timeout=aiohttp.ClientTimeout(
+                    total=max(self.timeout * 3, 30)
+                ),
                 headers={
                     "User-Agent": "BitcoreClient/1.0",
                 },
@@ -414,35 +431,19 @@ class BitcoreClient:
                 "Content-Type": "text/plain; charset=UTF-8",
             }
 
-        try:
-            async with session.request(
-                method,
-                url,
-                data=request_data,
-                headers=headers,
-                timeout=(
-                    None
-                    if method == "GET" and sid is not None
-                    else self.timeout
-                ),
-            ) as response:
-                body = await response.read()
-                if response.status != 200:
-                    raise RuntimeError(
-                        f"Polling {method} failed: HTTP "
-                        f"{response.status}: {body!r}"
-                    )
-                return body
-
-        except asyncio.TimeoutError as exc:
-            raise TimeoutError(
-                f"Bitcore polling request timed out: {method} {url}"
-            ) from exc
-
-        except aiohttp.ClientError as exc:
-            raise ConnectionError(
-                f"Bitcore polling connection failed: {exc}"
-            ) from exc
+        async with session.request(
+            method,
+            url,
+            data=request_data,
+            headers=headers,
+        ) as response:
+            body = await response.read()
+            if response.status != 200:
+                raise RuntimeError(
+                    f"Polling {method} failed: HTTP "
+                    f"{response.status}: {body!r}"
+                )
+            return body
 
     @staticmethod
     def _decode_polling_payload(body: bytes) -> List[str]:
@@ -511,8 +512,14 @@ class BitcoreClient:
         """Establish Engine.IO and Socket.IO over HTTP long polling."""
         await self._establish_polling_session()
         self._connected.set()
-        await self._notify_status("connected")
-        self._reader_task = self._loop.create_task(self._read_polling())
+        await self._notify_transport_connected()
+        self._start_reader(self._read_polling())
+
+    def _start_reader(self, coroutine) -> None:
+        if self._reader_task is not None and not self._reader_task.done():
+            coroutine.close()
+            return
+        self._reader_task = self._loop.create_task(coroutine)
 
     async def _establish_polling_session(self) -> None:
         """Create a fresh polling SID and restore Socket.IO subscriptions."""
@@ -549,20 +556,32 @@ class BitcoreClient:
             )
             await self._send_socket_message(packet)
 
+    async def _restore_websocket_subscriptions(self) -> None:
+        if self._headers_subscribed:
+            await self._send_header_subscriptions()
+        for address in self._subscribed_addresses:
+            packet = self._create_socketio_packet(
+                "subscribe",
+                "bitcoind/addresstxid",
+                [address],
+            )
+            await self._send_socket_message(packet)
+
     async def _read_polling(self) -> None:
         """Read and dispatch packets from the Engine.IO polling transport."""
         try:
-            while self._connected.is_set():
+            while not self._closed:
                 if self._polling_sid is None:
                     try:
                         await self._establish_polling_session()
-                        await self._notify_status("connected")
+                        self._connected.set()
+                        await self._notify_transport_connected()
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        print(
-                            "Bitcore polling reconnect error: "
-                            f"{exc}"
+                        await self._polling_unavailable(
+                            "Bitcore polling reconnect failed: %s",
+                            exc,
                         )
                         await asyncio.sleep(2)
                     continue
@@ -583,8 +602,11 @@ class BitcoreClient:
                             )
                 except asyncio.CancelledError:
                     raise
-                except Exception:
-                    await self._notify_status("reconnecting")
+                except Exception as exc:
+                    await self._polling_unavailable(
+                        "Bitcore polling request failed: %s",
+                        exc,
+                    )
                     self._polling_sid = None
                     await asyncio.sleep(2)
 
@@ -596,6 +618,18 @@ class BitcoreClient:
             self._polling_sid = None
             await self._notify_status("disconnected")
 
+    async def _polling_unavailable(self, message: str, error: Exception) -> None:
+        self._connected.clear()
+        logger.error(message, error)
+        if self._api_available is False:
+            if self._status != "disconnected":
+                await self._notify_status("disconnected")
+            return
+        if self._status not in ("disconnected", "reconnecting"):
+            await self._notify_status("disconnected")
+        if self._status != "reconnecting":
+            await self._notify_status("reconnecting")
+
     async def _connect_browser(self, websocket_url: str) -> None:
         """Connect using the browser WebSocket API exposed by Pyodide."""
         websocket = WebSocket.new(websocket_url)
@@ -605,7 +639,7 @@ class BitcoreClient:
 
         async def handle_open(_event: Any) -> None:
             self._connected.set()
-            await self._notify_status("connected")
+            await self._notify_transport_connected()
 
             if not connection_future.done():
                 connection_future.set_result(True)
@@ -637,17 +671,14 @@ class BitcoreClient:
         """Connect using the native Python websockets package."""
         self.ws = await websockets.connect(
             websocket_url,
-            open_timeout=self.timeout,
             ping_interval=None,
             ping_timeout=None,
         )
 
         self._connected.set()
-        await self._notify_status("connected")
+        await self._notify_transport_connected()
 
-        self._reader_task = self._loop.create_task(
-            self._read_native_websocket()
-        )
+        self._start_reader(self._read_native_websocket())
 
         self._start_keepalive()
 
@@ -657,6 +688,7 @@ class BitcoreClient:
             async for message in self.ws:
                 if message.startswith(self.ENGINEIO_OPEN_PREFIX):
                     await self._send_socket_message(self.SOCKETIO_CONNECT)
+                    await self._restore_websocket_subscriptions()
                     continue
 
                 if message.startswith(self.SOCKETIO_EVENT_PREFIX):
@@ -672,10 +704,11 @@ class BitcoreClient:
             pass
 
         except Exception as exc:
-            print(f"Bitcore WebSocket reader error: {exc}")
+            logger.error("Bitcore WebSocket reader error: %s", exc)
 
         finally:
             self._connected.clear()
+            await self._cancel_task("_keepalive_task")
             await self._notify_status("disconnected")
 
     def _handle_engineio_message_sync(self, message: str) -> None:
@@ -686,33 +719,59 @@ class BitcoreClient:
 
         if message.startswith(self.ENGINEIO_OPEN_PREFIX):
             self._send_socket_message_sync(self.SOCKETIO_CONNECT)
+            task = self._loop.create_task(
+                self._restore_websocket_subscriptions()
+            )
+            self._connection_tasks.add(task)
+            task.add_done_callback(self._connection_task_done)
             return
 
         if message.startswith(self.SOCKETIO_EVENT_PREFIX):
-            self._loop.create_task(self._handle_socketio_event(message))
+            task = self._loop.create_task(
+                self._handle_socketio_event(message)
+            )
+            self._connection_tasks.add(task)
+            task.add_done_callback(self._connection_task_done)
+
+    def _connection_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._connection_tasks.discard(task)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            logger.error("Bitcore event task failed: %s", error)
 
     async def reconnect(self) -> None:
         """Close the current connection and establish a fresh one."""
-        if self._connecting:
-            return
-
-        self._connected.clear()
-        await self.close()
-
-        await self._notify_status("reconnecting")
-        await asyncio.sleep(2)
-
-        await self.connect()
+        async with self._connect_lock:
+            await self._close_resources(preserve_subscriptions=True)
+            if self._api_available is not False:
+                await self._notify_status("reconnecting")
+            await self._connect()
 
     async def close(self) -> None:
         """Stop background tasks and close all client resources."""
+        async with self._connect_lock:
+            await self._close_resources(preserve_subscriptions=False)
+
+    async def _close_resources(self, preserve_subscriptions: bool) -> None:
+        self._closed = True
         self._connected.clear()
-        self._subscribed_addresses.clear()
-        self._headers_subscribed = False
+        if not preserve_subscriptions:
+            self._subscribed_addresses.clear()
+            self._headers_subscribed = False
         self._polling_sid = None
 
         await self._cancel_task("_reader_task")
         await self._cancel_task("_keepalive_task")
+        for task in tuple(self._connection_tasks):
+            task.cancel()
+        if self._connection_tasks:
+            await asyncio.gather(
+                *self._connection_tasks,
+                return_exceptions=True,
+            )
+        self._connection_tasks.clear()
 
         await self._close_websocket()
 
@@ -720,7 +779,7 @@ class BitcoreClient:
             try:
                 await self.session.close()
             except Exception:
-                pass
+                logger.debug("Error closing Bitcore HTTP session", exc_info=True)
 
         if (
             not IS_WEB
@@ -730,11 +789,15 @@ class BitcoreClient:
             try:
                 await self._polling_session.close()
             except Exception:
-                pass
+                logger.debug(
+                    "Error closing Bitcore polling session",
+                    exc_info=True,
+                )
 
         self.session = fetch if IS_WEB else None
         self._polling_session = None
         self._active_transport = None
+        await self._notify_status("disconnected")
 
     async def _cancel_task(self, attribute_name: str) -> None:
         """Cancel and await a background task stored on the client."""
@@ -744,6 +807,8 @@ class BitcoreClient:
             return
 
         setattr(self, attribute_name, None)
+        if task is asyncio.current_task():
+            return
         task.cancel()
 
         try:
@@ -751,11 +816,11 @@ class BitcoreClient:
         except asyncio.CancelledError:
             pass
         except Exception:
-            pass
+            logger.exception("Background Bitcore task failed during shutdown")
 
     def _start_keepalive(self) -> None:
         """Start the native keepalive task if it is not already running."""
-        if self._keepalive_task is None:
+        if self._keepalive_task is None or self._keepalive_task.done():
             self._keepalive_task = self._loop.create_task(
                 self._keepalive_loop()
             )
@@ -815,7 +880,10 @@ class BitcoreClient:
         try:
             self.ws.send(message)
         except Exception:
-            pass
+            logger.warning(
+                "Failed to send Bitcore WebSocket message",
+                exc_info=True,
+            )
 
     async def _handle_socketio_event(self, message: str) -> None:
         """Parse and dispatch a Socket.IO event packet."""
@@ -837,7 +905,7 @@ class BitcoreClient:
                 #self._update_height_from_info(event_data)    
 
         except (TypeError, IndexError, json.JSONDecodeError) as exc:
-            print(f"Bitcore Socket.IO event parse error: {exc}")
+            logger.error("Bitcore Socket.IO event parse error: %s", exc)
 
     async def _handle_block_event(self, block_hash: str) -> None:
         """Forward a new-block event to the registered callback."""
@@ -847,13 +915,15 @@ class BitcoreClient:
         status = await self.get("status")
         self._update_height_from_info(status)
         try:
-            await self.on_block_events({
+            result = self.on_block_events({
                 "block": {
                     "hash": block_hash,
                 }
             })
+            if inspect.isawaitable(result):
+                await result
         except Exception as exc:
-            print(f"Bitcore block callback error: {exc}")
+            logger.exception("Bitcore block callback failed: %s", exc)
 
     async def _handle_address_event(self, transaction: Dict[str, Any]) -> None:
         """Forward an address transaction event to the registered callback."""
@@ -861,11 +931,13 @@ class BitcoreClient:
             return
 
         try:
-            await self.on_address_events({
+            result = self.on_address_events({
                 "tx": transaction,
             })
+            if inspect.isawaitable(result):
+                await result
         except Exception as exc:
-            print(f"Bitcore transaction callback error: {exc}")
+            logger.exception("Bitcore transaction callback failed: %s", exc)
 
     def _update_height_from_info(self, data: Any) -> None:
         """Update the local chain height from a Bitcore info event."""
@@ -950,6 +1022,10 @@ class BitcoreClient:
             for utxo in utxos or []
         ]
 
+    def normalize_utxos(self, utxos: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+        """Backward-compatible wrapper for UTXO normalization."""
+        return self._normalize_utxos(utxos)
+
     async def get_balance(self, address: str) -> Dict[str, int]:
         """Return confirmed and unconfirmed balance for an address."""
         data = await self.get(f"addr/{address}")
@@ -961,45 +1037,16 @@ class BitcoreClient:
 
     async def get_history(self, address: str, limit: Optional[int] = 10) -> List[Dict[str, Any]]:
         """Return transaction history for an address."""
-        if limit is not None and (
-            isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
-        ):
-            raise ValueError("history limit must be a positive integer or None")
         endpoint = f"txs?address={address}"
         if limit is not None:
             endpoint += f"&limit={limit}"
 
-        try:
-            result = await self.get(endpoint)
-        except RuntimeError as exc:
-            message = str(exc).lower()
-            if "http 404" in message and "address not found" in message:
-                return []
-            raise
-        if not isinstance(result, dict):
-            raise ValueError("Bitcore history response must be an object")
-
-        txs = result.get("txs", [])
-        if not isinstance(txs, list):
-            raise ValueError("Bitcore history response 'txs' must be a list")
-
-        history = []
-        for index, tx in enumerate(txs):
-            if not isinstance(tx, dict) or not isinstance(tx.get("txid"), str):
-                raise ValueError(
-                    f"Bitcore history response txs[{index}] must contain a txid"
-                )
-            height = tx.get("blockheight")
-            if height is not None and (
-                isinstance(height, bool)
-                or not isinstance(height, int)
-                or height < 0
-            ):
-                raise ValueError(
-                    f"Bitcore history response txs[{index}].blockheight is invalid"
-                )
-            history.append({"tx_hash": tx["txid"], "height": height})
-        return history
+        result = await self.get(endpoint)
+        txs = result.get("txs", {})
+        return [
+            {"tx_hash": tx.get("txid"), "height": tx.get("blockheight")}
+            for tx in txs
+        ]
 
     async def get_listunspent(self, address: str) -> List[Dict[str, Any]]:
         """Return normalized unspent transaction outputs for an address."""
@@ -1032,28 +1079,17 @@ class BitcoreClient:
 
         return False
 
-    async def get_transaction(
-        self,
-        txid: str,
-        verbose: bool = True,
-    ) -> Optional[Dict[str, Any]]:
+    async def get_transaction(self, txid: str, verbose: bool = True) -> Dict[str, Any]:
         """Return a transaction by transaction ID."""
-        try:
-            return await self.get(f"tx/{txid}")
-        except RuntimeError as exc:
-            if "http 404" in str(exc).lower():
-                return None
-            raise
+        return await self.get(f"tx/{txid}")
 
     async def broadcast(self, tx_hex: str) -> Any:
         """Broadcast a signed raw transaction through the Bitcore API."""
-        try:
-            result = await self.post("tx/send", {"rawtx": tx_hex})
-        except Exception as exc:
-            if is_permanent_rejection(exc):
-                raise PermanentBroadcastRejection(str(exc)) from exc
-            raise
-        return result.get("txid") if isinstance(result, dict) else None
+        result = await self.post(
+            "tx/send",
+            {"rawtx": tx_hex}
+        )
+        return result.get("txid")
 
     # Unsupported Electrum-style methods
 
@@ -1090,17 +1126,19 @@ class BitcoreClient:
         if self.ws is None or not self._connected.is_set():
             return
 
-        try:
-            await self._send_socket_message(self.ENGINEIO_PONG)
-        except Exception:
-            pass
+        await self._send_socket_message(self.ENGINEIO_PONG)
 
     async def _notify_status(self, status: str) -> None:
         """Safely notify the caller about a connection state change."""
+        if status == self._status:
+            return
+        self._status = status
         if self.on_status is None:
             return
 
         try:
-            await self.on_status(status)
+            result = self.on_status(status)
+            if inspect.isawaitable(result):
+                await result
         except Exception as exc:
-            print(f"Bitcore status callback error: {exc}")
+            logger.exception("Bitcore status callback failed: %s", exc)

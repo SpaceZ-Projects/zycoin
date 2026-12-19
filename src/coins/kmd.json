@@ -1,0 +1,30 @@
+{
+  "ID": "kmd",
+  "NAME": "Komodo",
+  "SYMBOL": "KMD",
+  "BIP44_COIN_TYPE": 141,
+  "WIF_PREFIX": 188,
+  "ADDRTYPE_P2PKH": "3C",
+  "ADDRTYPE_P2SH": "55",
+  "DEFAULT_PORTS": {
+    "t": "10001",
+    "s": "20001"
+  },
+  "SERVERS": [
+    "electrum1.cipig.net",
+    "electrum2.cipig.net"
+  ],
+  "EXPLORER": "https://kmdexplorer.gleec.com",
+  "BITCORE_API": "https://kmdexplorer.gleec.com/insight-api-komodo/",
+  "BITCORE_SOCKET_PATH": "/socket.io/",
+  "XPUB_HEADERS": {
+    "standard": 76067358
+  },
+  "XPRV_HEADERS": {
+    "standard": 76066276
+  },
+  "BRANCH_ID": 1991772603,
+  "TX_VERSION": 4,
+  "OVERWINTERED": true,
+  "VERSION_GROUP_ID": 2301567109
+}

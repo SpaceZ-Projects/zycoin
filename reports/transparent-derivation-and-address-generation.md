@@ -24,7 +24,7 @@ compared with upstream chain parameters. BitcoinZ's serializer also matched
 the recorded published P2PKH vector. However, the available evidence did not
 include independent derived-address vectors for all configurations:
 derivation is Partially Verified, while serialization is Verified for the
-parameters exercised. Consult the [historical per-network results](coin-registry-compatibility-audit.md)
+parameters exercised. Consult the [coin registry report](coin-registry-and-network-compatibility.md)
 before interpreting status per coin.
 
 ## Verification and limitations
@@ -36,6 +36,5 @@ Exact suite results and source provenance remain in the full record.
 
 ## References
 
-See [transparent address usage](../docs/USER_GUIDE.md#bip-39-and-transparent-addresses),
-the [coin registry report](coin-registry-and-network-compatibility.md), and
-the [historical compatibility record](coin-registry-compatibility-audit.md).
+See [transparent address usage](../docs/USER_GUIDE.md#transparent-wallet) and
+the [coin registry report](coin-registry-and-network-compatibility.md).
