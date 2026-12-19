@@ -4,40 +4,34 @@ README = Path(__file__).resolve().parent / "README.md"
 
 setup(
     name="zycoin",
-    version="2.0.0",
-    description="Async Python clients and wallet primitives for Electrum, Bitcore, and Lightwalletd networks.",
-    long_description=(
-        README.read_text(encoding="utf-8") if README.is_file() else ""
-    ),
+    version="1.1.3",
+    description="Python client library for BitcoinZ, Komodo, Litecoin, and related blockchain networks using Electrum and Bitcore APIs.",
+    long_description=README.read_text(encoding="utf-8"),
     long_description_content_type="text/markdown",
+    project_urls={
+        "Homepage": "https://github.com/SpaceZ-Projects/zycoin",
+        "Documentation": "https://github.com/SpaceZ-Projects/zycoin/tree/main/docs",
+        "Source Code": "https://github.com/SpaceZ-Projects/zycoin",
+        "Bug Tracker": "https://github.com/SpaceZ-Projects/zycoin/issues",
+    },
     author="BitcoinZ Community",
     license="MIT",
-    packages=[
-        "zycoin",
-        "zycoin.clients",
-        "zycoin.clients.protocol",
-    ],
+    packages=["zycoin"],
     package_dir={"zycoin": "src"},
-    include_package_data=True,
     package_data={
-        "zycoin": [
-            "clients/*.py",
-            "coins/*.json",
-            "wordlist/*.txt",
-        ],
-        "zycoin.clients.protocol": [
-            "*.proto",
-            "LICENSE",
-        ],
+        'zycoin': [
+            'wordlist/*.txt',
+            'clients/*.py',
+            'coins/*.json',
+        ]
     },
     python_requires=">=3.10",
     install_requires=[
         "ecdsa>=0.19.2",
+        "pbkdf2>=1.3",
         "pyaes>=1.6.1",
         "aiohttp>=3.14.3; platform_system != 'Emscripten'",
-        "websockets>=16.1.1; platform_system != 'Emscripten'",
-        "grpcio>=1.62.3; platform_system != 'Emscripten'",
-        "protobuf>=4.25.3; platform_system != 'Emscripten'",
+        "websockets>=16.1.1; platform_system != 'Emscripten'"
     ],
     keywords=[
         "bitcoinz",
@@ -45,9 +39,10 @@ setup(
         "electrum",
         "blockchain",
         "zcash",
+        "litecoin",
+        "komodo",
         "zycoin",
-        "bitcore",
-        "zclassic"
+        "bitcore"
     ],
     classifiers=[
         "Programming Language :: Python :: 3",
