@@ -1,80 +1,108 @@
 # Events, callbacks, and notifications
 
-Both clients expose `on_status`, `on_block_events`, and `on_address_events`
-callback attributes. Set a synchronous function or an `async def` function.
-Direct client callbacks receive the client's data; manager callbacks are
-coin-scoped and normalized as described below.
+Electrum, Bitcore, Lightwalletd, and `ClientManager` support asynchronous
+status and notification handling. Callbacks may be synchronous or `async def`;
+callback exceptions are logged and do not terminate the client reader loop.
 
-## Direct client callback shapes
+## Normalized manager events
 
-| Callback | Argument |
-|---|---|
-| `on_status` | A string such as `"connecting"`, `"connected"`, `"reconnecting"`, or `"disconnected"`. |
-| `on_block_events` | `{"block": {"hash": "<block hash>"}}`. |
-| `on_address_events` | `{"tx": {"address": "<address>", "txid": "<transaction id>"}}` for Electrum mempool notifications; Bitcore forwards the service's address transaction object under `"tx"`. |
-
-Electrum header subscriptions provide an initial height/hex result and later
-header notifications. An address script-hash update triggers a mempool lookup
-and emits transaction IDs found there. Bitcore subscribes to block events and
-`bitcoind/addresstxid` address events.
-
-## Manager callbacks
-
-The manager wraps status events as:
+Use `add_event_listener()` for a common event envelope across protocols:
 
 ```python
-{"coin": "btcz", "status": "connected"}
+manager.add_event_listener("status", lambda event: print("status:", event))
+manager.add_event_listener("block", lambda event: print("block:", event["block"]))
+manager.add_event_listener(
+    "transaction",
+    lambda event: print("transaction:", event["transaction"]),
+)
 ```
 
-Block events are delivered as `{"block": {"hash": "...", "coin": "btcz"}}`.
-Address events are delivered as `{"tx": {"txid": "...", "coin": "btcz", ...}}`.
-Each coin has independent status state.
+Event types are `"status"`, `"block"`, and `"transaction"`. Events include
+`coin`, `network`, `event_type`, `timestamp`, and `metadata`, plus a payload
+field appropriate to the type:
 
-The manager deduplicates status transitions and keeps a bounded in-memory
-notification cache (10,000 identities). Block identity is the block hash;
-transaction identity is the transaction ID and address, scoped by coin. The
-cache is process-local, not persistent delivery deduplication. Direct client
-callbacks do not use the manager's deduplication cache.
+- `status`: `status`, such as `"connecting"`, `"connected"`, or
+  `"disconnected"`.
+- `block`: `block`, with the notification's block metadata.
+- `transaction`: `transaction`, with fields such as `txid`, address,
+  confirmation state, and height when known.
 
-Callback exceptions are logged and do not crash the manager's reader loop.
-Keep handlers short; for slow work, enqueue the event with
-`asyncio.Queue.put_nowait()` and process it in a separate task.
+The manager deduplicates events in a bounded in-memory cache (10,000
+identities). This is not persistent delivery deduplication. Listener callbacks
+run on the event loop; enqueue slow work rather than blocking it.
 
-## Working monitor pattern
+## Legacy callback attributes
 
-**Live network required.** Enter an address for the coin you choose.
+The callback attributes `on_status`, `on_block_events`, and
+`on_address_events` remain available for compatibility. Direct client
+callbacks and manager callbacks retain their older, smaller payload shapes:
+
+| Callback | Direct client argument | Manager argument |
+|---|---|---|
+| `on_status` | Status string | `{"coin": "...", "status": "connected"}` |
+| `on_block_events` | `{"block": {"hash": "..."}}` (hash may be absent for some protocols) | `{"block": {"hash": "...", "coin": "..."}}` |
+| `on_address_events` | `{"tx": {"address": "...", "txid": "..."}}` or protocol transaction data | `{"tx": {"txid": "...", "coin": "...", ...}}` |
+
+Use normalized event listeners for new code. Manager callback exceptions are
+logged; the manager's event cache and notification cache are process-local.
+
+## Subscriptions
+
+Subscribe using `ClientManager` so unsupported protocol operations raise
+`ClientCapabilityError` rather than silently doing nothing:
 
 ```python
+await manager.subscribe_headers("btcz")
+await manager.subscribe_address("btcz", "YOUR_BTCZ_MAINNET_ADDRESS")
+```
+
+Electrum and Bitcore use their service subscription mechanisms. Lightwalletd
+uses block and mempool streams, then filters transparent transactions against
+subscribed addresses client-side; it is not a server-side per-address push
+subscription. Notifications are advisory and do not validate that an output
+is still unspent.
+
+See [Lightwalletd](lightwalletd.md), [Electrum](electrum.md), and
+[Bitcore](bitcore.md) for protocol-specific behavior.
+
+## Long-running monitor
+
+**Live network required.** Provide an address valid for the selected mainnet
+coin. ZEC uses Lightwalletd; other coin protocol availability depends on the
+coin configuration.
+
+```python
+import argparse
 import asyncio
 from zycoin.manager import ClientManager
 
 
-async def main():
+async def main(coin, address):
     manager = ClientManager()
-    manager.on_status = lambda event: print("status:", event)
-    manager.on_block_events = lambda event: print("block:", event)
-    manager.on_address_events = lambda event: print("address:", event)
-    client = manager.add("btcz")
+    manager.add_event_listener("status", lambda event: print("status:", event))
+    manager.add_event_listener("block", lambda event: print("block:", event))
+    manager.add_event_listener(
+        "transaction",
+        lambda event: print("transaction:", event["transaction"]),
+    )
+    manager.add(coin)
 
     try:
-        client = await manager.connect("btcz")
-        await client.subscribe_headers()
-        await client.subscribe_address("YOUR_BTCZ_MAINNET_ADDRESS")
+        await manager.connect(coin)
+        await manager.subscribe_headers(coin)
+        await manager.subscribe_address(coin, address)
         await asyncio.Event().wait()
     finally:
         await manager.disconnect_all()
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("coin", help="coin ID, for example btcz or zec")
+    parser.add_argument("address", help="mainnet address for that coin")
+    args = parser.parse_args()
     try:
-        asyncio.run(main())
+        asyncio.run(main(args.coin, args.address))
     except KeyboardInterrupt:
         pass
 ```
-
-Synchronous callbacks are invoked on the event loop; do not perform blocking
-I/O in them. Asynchronous callbacks are awaited. Manager status callback
-arguments are dictionaries, unlike the direct clients' status strings.
-
-For client-specific subscribe/unsubscribe methods, see
-[Electrum](electrum.md) and [Bitcore](bitcore.md).

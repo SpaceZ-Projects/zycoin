@@ -17,7 +17,9 @@ python -m pip install -e .
 ```
 
 Python 3.10 or newer is required.
-The bundled mainnet coins are BTCZ, FLUX, ZER, ZERC, KMD, and LTC.
+The bundled mainnet coins are BTC, BTCZ, FLUX, KMD, LTC, ZER, and ZERC.
+Bitcoin support is limited to legacy Base58 addresses and non-witness P2PKH
+transactions; SegWit and Taproot are not supported.
 
 ## Quick start
 
@@ -42,23 +44,24 @@ if __name__ == "__main__":
 ```
 
 This example needs a reachable public Electrum server. For local, network-free
-examples and complete guides, see the [documentation index](docs/index.md).
+examples and complete guides, see the [documentation index](https://github.com/SpaceZ-Projects/zycoin/blob/main/docs/index.md).
 
 ## Documentation
 
-- [Getting started](docs/getting-started.md)
-- [Supported coins](docs/supported-coins.md)
-- [ClientManager](docs/client-manager.md)
-- [Electrum client](docs/electrum.md)
-- [Bitcore client](docs/bitcore.md)
-- [Events and callbacks](docs/events.md)
-- [Cryptography and addresses](docs/cryptography.md)
-- [Keystores and BIP44](docs/keystore.md)
-- [Transactions](docs/transactions.md)
-- [Coin configuration](docs/coin-configuration.md)
-- [Errors and troubleshooting](docs/troubleshooting.md)
-- [Runnable examples](examples/)
+- [Getting started](https://github.com/SpaceZ-Projects/zycoin/blob/main/docs/getting-started.md)
+- [Supported coins](https://github.com/SpaceZ-Projects/zycoin/blob/main/docs/supported-coins.md)
+- [ClientManager](https://github.com/SpaceZ-Projects/zycoin/blob/main/docs/client-manager.md)
+- [Electrum client](https://github.com/SpaceZ-Projects/zycoin/blob/main/docs/electrum.md)
+- [Bitcore client](https://github.com/SpaceZ-Projects/zycoin/blob/main/docs/bitcore.md)
+- [Events and callbacks](https://github.com/SpaceZ-Projects/zycoin/blob/main/docs/events.md)
+- [Cryptography and addresses](https://github.com/SpaceZ-Projects/zycoin/blob/main/docs/cryptography.md)
+- [Keystores and BIP44](https://github.com/SpaceZ-Projects/zycoin/blob/main/docs/keystore.md)
+- [Ledger hardware support](https://github.com/SpaceZ-Projects/zycoin/blob/main/docs/ledger-hardware.md)
+- [Transactions](https://github.com/SpaceZ-Projects/zycoin/blob/main/docs/transactions.md)
+- [Coin configuration](https://github.com/SpaceZ-Projects/zycoin/blob/main/docs/coin-configuration.md)
+- [Errors and troubleshooting](https://github.com/SpaceZ-Projects/zycoin/blob/main/docs/troubleshooting.md)
+- [Runnable examples](https://github.com/SpaceZ-Projects/zycoin/blob/main/examples/)
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/SpaceZ-Projects/zycoin/blob/main/LICENSE).

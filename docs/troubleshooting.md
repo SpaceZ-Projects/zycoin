@@ -32,19 +32,27 @@ Litecoin address support is limited to Base58Check P2PKH (`0x30`) and
 configured P2SH (`0x32`). Litecoin's alternative `0x05` P2SH prefix,
 Bech32/SegWit addresses (`ltc1...`), and MWEB addresses are not supported.
 
+Bitcoin address support is limited to Base58Check P2PKH (`0x00`) and P2SH
+(`0x05`). Bech32/SegWit and Taproot addresses are not supported.
+
 ## Transaction issues
 
 - Supply the matching coin to every constructor/helper that accepts it.
-- Inputs need real outpoint hashes/indexes, values in satoshis, public keys,
+- Inputs need real outpoint hashes/indexes, values in the coin's smallest
+  unit, public keys,
   signatures, script type, and address fields.
 - The library does not select UTXOs, compute fees, create change, or guarantee a
   transaction is valid for a network upgrade.
 - Fee estimators are client/server features: Electrum forwards server methods;
-  Bitcore explicitly raises `NotImplementedError` for fee estimation.
+  Bitcore raises `ClientCapabilityError` for fee estimation rather than guessing.
 - `Transaction.estimated_size()` is currently unreliable for incomplete
   transactions; do not use it as an automatic fee source.
 - Only transparent transactions are supported by the wallet workflow; shielded
   note construction/spending is not documented as supported.
+- Low-level `Transaction.sign()` does not fetch or verify a previous
+  transaction or prove an outpoint is unspent. Verify the referenced output
+  and ownership before signing; Ledger signing also enforces its narrower
+  per-coin profiles in [Ledger hardware support](ledger-hardware.md).
 
 ## Async shutdown and callbacks
 

@@ -5,22 +5,34 @@ import inspect
 import json
 import logging
 from collections import OrderedDict
-from .clients import ElectrumClient, BitcoreClient
+from .clients import BitcoreClient, ElectrumClient, LightwalletdClient
+from .clients.api import (
+    ClientCapabilityError,
+    ClientDataError,
+    normalize_balance,
+    normalize_history,
+    normalize_transaction,
+)
+from .clients.events import ClientEventEmitter, EVENT_TYPES
 from .coin_loader import get_coin
 
 logger = logging.getLogger(__name__)
 
 
-class ClientManager:
+class ClientManager(ClientEventEmitter):
 
     def __init__(self):
+        self._init_event_emitter(None)
         self.clients = {}
         self.coin_configs = {}
         self.protocols = {}
+        self.networks = {}
         self._switch_locks = {}
         self._last_status = {}
         self._seen_notifications = OrderedDict()
         self._notification_cache_size = 10000
+        self._seen_events = OrderedDict()
+        self._client_event_bridges = {}
 
         self.on_block_events = None
         self.on_address_events = None
@@ -28,13 +40,31 @@ class ClientManager:
 
         self.ks = None
 
-    def add(self, coin, protocol=None):
+    def add(self, coin, protocol=None, *, network="mainnet"):
         coin_config = get_coin(coin)
         key = coin_config.ID
+        if not isinstance(network, str) or network.casefold() not in {
+            "mainnet",
+            "testnet",
+        }:
+            raise ValueError("network must be 'mainnet' or 'testnet'")
+        network = network.casefold()
+        if network == "testnet" and coin_config.ID != "zec":
+            raise ValueError("Testnet client support is configured only for ZEC")
 
         if key in self.clients:
+            if self.networks.get(key, "mainnet") != network:
+                raise ValueError(
+                    f"Coin '{key}' is already registered for "
+                    f"{self.networks.get(key, 'mainnet')}"
+                )
             return self.clients[key]
 
+        lightwalletd_servers = (
+            coin_config.LIGHTWALLETD_SERVERS
+            if network == "mainnet"
+            else coin_config.LIGHTWALLETD_TESTNET_SERVERS
+        )
         transport_ports = {"tcp": "t", "ssl": "s", "wss": "w"}
         electrum_protocols = [
             protocol_name
@@ -42,7 +72,14 @@ class ClientManager:
             if coin_config.SERVERS and port_key in coin_config.DEFAULT_PORTS
         ]
 
-        if protocol == "bitcore":
+        if protocol == "lightwalletd":
+            if not lightwalletd_servers:
+                raise ValueError(
+                    f"Coin '{key}' has no Lightwalletd {network} servers"
+                )
+            protocols = ["lightwalletd"]
+
+        elif protocol == "bitcore":
             protocols = ["bitcore"] + electrum_protocols
 
         elif protocol in transport_ports:
@@ -63,25 +100,69 @@ class ClientManager:
                     protocols.append("bitcore")
             elif coin_config.BITCORE_API:
                 protocols = ["bitcore"]
+            elif lightwalletd_servers:
+                protocols = ["lightwalletd"]
             else:
                 raise ValueError(
-                    f"Coin '{key}' has no Electrum servers or Bitcore API"
+                    f"Coin '{key}' has no Electrum servers, Bitcore API, "
+                    "or Lightwalletd servers"
                 )
 
         client = self._create_client(
             key,
             coin_config,
-            protocols[0]
+            protocols[0],
+            network=network,
         )
 
         self.protocols[key] = protocols
+        self.networks[key] = network
         self.coin_configs[key] = coin_config
         self._switch_locks[key] = asyncio.Lock()
         self.clients[key] = client
+        self._attach_event_bridges(key, client)
 
         return client
 
-    def _create_client(self, coin, coin_config, protocol):
+    def add_event_listener(self, event_type, callback):
+        super().add_event_listener(event_type, callback)
+        for coin, client in tuple(self.clients.items()):
+            self._attach_event_bridge(coin, client, event_type)
+
+    def remove_event_listener(self, event_type, callback):
+        removed = super().remove_event_listener(event_type, callback)
+        if not self.has_event_listeners(event_type):
+            for coin, client in tuple(self.clients.items()):
+                self._detach_event_bridge(coin, client, event_type)
+        return removed
+
+    def _attach_event_bridges(self, coin, client):
+        for event_type in EVENT_TYPES:
+            if self.has_event_listeners(event_type):
+                self._attach_event_bridge(coin, client, event_type)
+
+    def _attach_event_bridge(self, coin, client, event_type):
+        key = (id(client), event_type)
+        if key in self._client_event_bridges:
+            return
+
+        async def route(event, coin=coin, client=client):
+            await self._route_event(coin, client, event)
+
+        client.add_event_listener(event_type, route)
+        self._client_event_bridges[key] = route
+
+    def _detach_event_bridge(self, coin, client, event_type):
+        key = (id(client), event_type)
+        callback = self._client_event_bridges.pop(key, None)
+        if callback is not None:
+            client.remove_event_listener(event_type, callback)
+
+    def _create_client(self, coin, coin_config, protocol, *, network="mainnet"):
+        if network != "mainnet" and protocol != "lightwalletd":
+            raise ValueError(
+                f"{protocol} does not support the selected {network} network"
+            )
         if protocol in ("tcp", "ssl", "wss"):
             if not coin_config.SERVERS:
                 raise ValueError(f"Coin '{coin}' has no Electrum servers")
@@ -93,6 +174,9 @@ class ClientManager:
                 raise ValueError(f"Coin '{coin}' has no Bitcore API")
 
             client = BitcoreClient(coin_config)
+
+        elif protocol == "lightwalletd":
+            client = LightwalletdClient(coin_config, network=network)
 
         else:
             raise ValueError(f"Unknown protocol: {protocol}")
@@ -108,6 +192,8 @@ class ClientManager:
         client.on_address_events = lambda data, coin=coin, client=client: (
             self._route_notification(coin, client, data)
         )
+        client._manager_legacy_callbacks = True
+        client._legacy_events_enabled = False
 
         return client
 
@@ -118,6 +204,53 @@ class ClientManager:
     async def _route_notification(self, coin, client, data):
         if self.clients.get(coin) is client:
             await self._on_notification(coin, data)
+
+    async def _route_event(self, coin, client, event):
+        if self.clients.get(coin) is not client:
+            return
+        if event.get("coin") != coin:
+            return
+        if event.get("network") != self.networks.get(coin):
+            return
+        key = self._event_key(event)
+        if key is not None and key in self._seen_events:
+            self._seen_events.move_to_end(key)
+            return
+        if key is not None:
+            self._seen_events[key] = None
+            if len(self._seen_events) > self._notification_cache_size:
+                self._seen_events.popitem(last=False)
+        await self.dispatch_event(event)
+
+    @staticmethod
+    def _event_key(event):
+        event_type = event.get("event_type")
+        if event_type == "block":
+            payload = event.get("block")
+            identity = payload.get("hash") or payload.get("height") if isinstance(payload, dict) else None
+            address = None
+            confirmation = None
+        elif event_type == "transaction":
+            payload = event.get("transaction")
+            identity = (
+                payload.get("txid") or payload.get("tx_hash")
+                if isinstance(payload, dict)
+                else None
+            )
+            address = payload.get("address") if isinstance(payload, dict) else None
+            confirmation = payload.get("confirmed") if isinstance(payload, dict) else None
+        else:
+            return None
+        if identity is None:
+            return None
+        return (
+            event.get("coin"),
+            event.get("network"),
+            event_type,
+            str(identity),
+            address,
+            confirmation,
+        )
 
     async def _on_status(self, coin, status):
         if self._last_status.get(coin) == status:
@@ -142,8 +275,15 @@ class ClientManager:
         value = data[kind]
         identity = value.get("hash") if kind == "block" else value.get("txid")
         if identity:
-            address = value.get("address") if kind == "tx" else None
-            stable_value = (kind, identity, address)
+            if kind == "tx":
+                stable_value = (
+                    kind,
+                    identity,
+                    value.get("address"),
+                    value.get("confirmed"),
+                )
+            else:
+                stable_value = (kind, identity)
         else:
             stable_value = (
                 kind,
@@ -235,10 +375,15 @@ class ClientManager:
                     client = self._create_client(
                         coin,
                         coin_config,
-                        protocol
+                        protocol,
+                        network=self.networks[coin],
                     )
 
                 self.clients[coin] = client
+                self._attach_event_bridges(coin, client)
+                client._legacy_events_enabled = bool(
+                    self.on_block_events or self.on_address_events
+                )
                 await client.connect()
 
                 return client
@@ -254,6 +399,13 @@ class ClientManager:
                             "Failed to clean up %s client after connection error",
                             coin,
                         )
+                    if client is not previous_client:
+                        for event_type in EVENT_TYPES:
+                            self._detach_event_bridge(
+                                coin,
+                                client,
+                                event_type,
+                            )
                 if self.clients.get(coin) is client:
                     if previous_client is None:
                         self.clients.pop(coin, None)
@@ -319,10 +471,15 @@ class ClientManager:
                     client = self._create_client(
                         key,
                         coin_config,
-                        protocol
+                        protocol,
+                        network=self.networks[key],
                     )
 
                     self.clients[key] = client
+                    self._attach_event_bridges(key, client)
+                    client._legacy_events_enabled = bool(
+                        self.on_block_events or self.on_address_events
+                    )
                     await client.connect()
 
                     try:
@@ -331,6 +488,12 @@ class ClientManager:
                         logger.exception(
                             "Failed to clean up previous client for %s",
                             key,
+                        )
+                    for event_type in EVENT_TYPES:
+                        self._detach_event_bridge(
+                            key,
+                            current,
+                            event_type,
                         )
 
                     return client
@@ -347,6 +510,12 @@ class ClientManager:
                             logger.exception(
                                 "Failed to clean up switched client for %s",
                                 key,
+                            )
+                        for event_type in EVENT_TYPES:
+                            self._detach_event_bridge(
+                                key,
+                                client,
+                                event_type,
                             )
                     if current.is_connected():
                         await self._on_status(key, "connected")
@@ -381,9 +550,105 @@ class ClientManager:
                     )
                 return await self._connect_with_fallback(key)
 
-    async def disconnect(self, coin):
+    async def close(self, coin):
         client = self.get(coin)
         await client.close()
+
+    async def disconnect(self, coin):
+        await self.close(coin)
+
+    async def remove(self, coin):
+        key = get_coin(coin).ID
+        client = self.clients.get(key)
+        if client is None:
+            return None
+
+        async with self._switch_locks[key]:
+            await client.close()
+            for event_type in EVENT_TYPES:
+                self._detach_event_bridge(key, client, event_type)
+            self.clients.pop(key, None)
+            self.protocols.pop(key, None)
+            self.networks.pop(key, None)
+            self.coin_configs.pop(key, None)
+            self._switch_locks.pop(key, None)
+            self._last_status.pop(key, None)
+            self._seen_notifications = OrderedDict(
+                (item, value)
+                for item, value in self._seen_notifications.items()
+                if item[0] != key
+            )
+            self._seen_events = OrderedDict(
+                (item, value)
+                for item, value in self._seen_events.items()
+                if item[0] != key
+            )
+            return client
+
+    async def get_balance(self, coin, address):
+        return normalize_balance(await self.get(coin).get_balance(address))
+
+    async def get_utxos(self, coin, address):
+        return await self.get(coin).get_utxos(address)
+
+    async def get_history(self, coin, address):
+        return normalize_history(await self.get(coin).get_history(address))
+
+    async def get_transaction(self, coin, txid):
+        result = await self.get(coin).get_transaction(txid, verbose=False)
+        return normalize_transaction(result, txid)
+
+    async def broadcast(self, coin, raw_transaction):
+        if not isinstance(raw_transaction, str) or not raw_transaction:
+            raise ValueError("raw_transaction must be a non-empty hex string")
+        txid = await self.get(coin).broadcast(raw_transaction)
+        if not isinstance(txid, str) or not txid:
+            raise ClientDataError(
+                "Client did not return a transaction ID after broadcast"
+            )
+        return txid
+
+    async def get_fee(self, coin, *, blocks=None, transaction=None):
+        return await self.get(coin).get_fee(
+            blocks=blocks,
+            transaction=transaction,
+        )
+
+    async def subscribe_address(self, coin, address):
+        client = self.get(coin)
+        subscribe = getattr(client, "subscribe_address", None)
+        if not callable(subscribe):
+            raise ClientCapabilityError(
+                f"{self.get_protocol(coin)} does not support address subscriptions"
+            )
+        return await subscribe(address)
+
+    async def unsubscribe_address(self, coin, address):
+        client = self.get(coin)
+        unsubscribe = getattr(client, "unsubscribe_address", None)
+        if not callable(unsubscribe):
+            raise ClientCapabilityError(
+                f"{self.get_protocol(coin)} does not support address subscriptions"
+            )
+        return await unsubscribe(address)
+
+    async def subscribe_headers(self, coin):
+        client = self.get(coin)
+        subscribe = getattr(client, "subscribe_headers", None)
+        if not callable(subscribe):
+            raise ClientCapabilityError(
+                f"{self.get_protocol(coin)} does not support header subscriptions"
+            )
+        return await subscribe()
+
+    async def unsubscribe_headers(self, coin):
+        client = self.get(coin)
+        unsubscribe = getattr(client, "unsubscribe_headers", None)
+        if not callable(unsubscribe):
+            raise ClientCapabilityError(
+                f"{self.get_protocol(coin)} does not support header subscriptions"
+            )
+        return await unsubscribe()
 
     async def disconnect_all(self):
         results = await asyncio.gather(
@@ -411,6 +676,9 @@ class ClientManager:
         if isinstance(client, BitcoreClient):
             return client.is_connected()
 
+        if isinstance(client, LightwalletdClient):
+            return client.is_connected()
+
         return False
 
     def _get_protocol(self, client):
@@ -419,6 +687,9 @@ class ClientManager:
 
         if isinstance(client, BitcoreClient):
             return "bitcore"
+
+        if isinstance(client, LightwalletdClient):
+            return "lightwalletd"
 
         return None
 

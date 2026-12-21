@@ -1,0 +1,77 @@
+{
+  "ID": "zec",
+  "NAME": "Zcash",
+  "SYMBOL": "ZEC",
+  "BIP44_COIN_TYPE": 133,
+  "WIF_PREFIX": 128,
+  "ADDRTYPE_P2PKH": "1CB8",
+  "ADDRTYPE_P2SH": "1CBD",
+  "DEFAULT_PORTS": {
+    "t": "50001",
+    "s": "50002",
+    "w": "50004"
+  },
+  "SERVERS": [],
+  "EXPLORER": "https://mainnet.zcashexplorer.app/",
+  "BITCORE_API": "",
+  "BITCORE_SOCKET_PATH": "/socket.io/",
+  "LIGHTWALLETD_SERVERS": [
+    {
+      "host": "lwd.zcashexplorer.app",
+      "port": 9067,
+      "tls": true
+    },
+    {
+      "host": "zec-node.cakewallet.com",
+      "port": 443,
+      "tls": true
+    },
+    {
+      "host": "zec.rocks",
+      "port": 443,
+      "tls": true
+    },
+    {
+      "host": "na.zec.rocks",
+      "port": 443,
+      "tls": true
+    },
+    {
+      "host": "eu.zec.rocks",
+      "port": 443,
+      "tls": true
+    },
+    {
+      "host": "eu.zec.stardust.rest",
+      "port": 443,
+      "tls": true
+    },
+    {
+      "host": "us.zec.stardust.rest",
+      "port": 443,
+      "tls": true
+    }
+  ],
+  "LIGHTWALLETD_TESTNET_SERVERS": [
+    {
+      "host": "zcash.mysideoftheweb.com",
+      "port": 19067,
+      "tls": true
+    },
+    {
+      "host": "testnet.zec.rocks",
+      "port": 443,
+      "tls": true
+    }
+  ],
+  "XPUB_HEADERS": {
+    "standard": 76067358
+  },
+  "XPRV_HEADERS": {
+    "standard": 76066276
+  },
+  "BRANCH_ID": 1412952880,
+  "TX_VERSION": 4,
+  "OVERWINTERED": true,
+  "VERSION_GROUP_ID": 2301567109
+}

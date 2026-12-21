@@ -14,7 +14,8 @@
   "SERVERS": [
     "electrum1.btcz.rocks",
     "electrum2.btcz.rocks",
-    "electrum4.btcz.rocks"
+    "electrum4.btcz.rocks",
+    "electrum6.btcz.rocks"
   ],
   "EXPLORER": "https://explorer.btcz.rocks",
   "BITCORE_API": "https://explorer.btcz.rocks/api/",

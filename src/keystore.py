@@ -582,14 +582,37 @@ def xpubkey_to_pubkey(x_pubkey, coin=DEFAULT_COIN):
 
 hw_keystores = {}
 
-def register_keystore(hw_type, constructor):
-    hw_keystores[hw_type] = constructor
 
-def hardware_keystore(d):
-    hw_type = d['hw_type']
+def register_keystore(hw_type, constructor):
+    if not isinstance(hw_type, str) or not hw_type.strip():
+        raise ValueError("hardware keystore type must be a non-empty string")
+    key = hw_type.strip().lower()
+    existing = hw_keystores.get(key)
+    if existing is not None and existing is not constructor:
+        raise ValueError(f"hardware keystore type is already registered: {key}")
+    hw_keystores[key] = constructor
+
+
+def hardware_keystore(d, coin: CoinConfig):
+    hw_type = d.get("hw_type")
+    if not isinstance(hw_type, str):
+        raise ValueError("hardware keystore record requires a hw_type")
+    hw_type = hw_type.strip().lower()
+    if hw_type == "ledger_btcz" and hw_type not in hw_keystores:
+        from .hardware.ledger.zcash.btcz import BtczLedgerKeyStore
+
+        register_keystore(hw_type, BtczLedgerKeyStore)
+    if hw_type == "ledger_bitcoin" and hw_type not in hw_keystores:
+        from .hardware.ledger.bitcoin.keystore import BitcoinFamilyLedgerKeyStore
+
+        register_keystore(hw_type, BitcoinFamilyLedgerKeyStore)
+    if hw_type == "ledger_zec" and hw_type not in hw_keystores:
+        from .hardware.ledger.zcash.zec import ZecLedgerKeyStore
+
+        register_keystore(hw_type, ZecLedgerKeyStore)
     if hw_type in hw_keystores:
         constructor = hw_keystores[hw_type]
-        return constructor(d)
+        return constructor(d, coin=coin)
     raise Exception('unknown hardware type: {}'.format(hw_type))
 
 def load_keystore(storage, name, coin: CoinConfig = DEFAULT_COIN):
@@ -606,7 +629,7 @@ def load_keystore(storage, name, coin: CoinConfig = DEFAULT_COIN):
     elif t == 'bip32':
         k = BIP32_KeyStore(d, coin)
     elif t == 'hardware':
-        k = hardware_keystore(d)
+        k = hardware_keystore(d, coin)
     else:
         raise Exception(
             'Unknown type {} for keystore named {}'.format(t, name))

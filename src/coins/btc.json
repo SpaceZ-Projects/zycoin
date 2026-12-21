@@ -1,0 +1,33 @@
+{
+  "ID": "btc",
+  "NAME": "Bitcoin",
+  "SYMBOL": "BTC",
+  "BIP44_COIN_TYPE": 0,
+  "WIF_PREFIX": 128,
+  "ADDRTYPE_P2PKH": "00",
+  "ADDRTYPE_P2SH": "05",
+  "DEFAULT_PORTS": {
+    "t": "50001",
+    "s": "50002",
+    "w": "50004"
+  },
+  "SERVERS": [
+    "bitcoin.lu.ke",
+    "guichet.centure.cc",
+    "electrum.qtornado.com",
+    "tardis.bauerj.eu"
+  ],
+  "EXPLORER": "https://mempool.space/",
+  "BITCORE_API": "",
+  "BITCORE_SOCKET_PATH": "/socket.io/",
+  "XPUB_HEADERS": {
+    "standard": 76067358
+  },
+  "XPRV_HEADERS": {
+    "standard": 76066276
+  },
+  "BRANCH_ID": 0,
+  "TX_VERSION": 2,
+  "OVERWINTERED": false,
+  "VERSION_GROUP_ID": null
+}

@@ -8,15 +8,24 @@ from zycoin.manager import ClientManager
 
 async def main(coin, address):
     manager = ClientManager()
-    manager.on_status = lambda event: print("status:", event)
-    manager.on_block_events = lambda event: print("block:", event)
-    manager.on_address_events = lambda event: print("transaction:", event)
+    manager.add_event_listener(
+        "status",
+        lambda event: print("status:", event["status"]),
+    )
+    manager.add_event_listener(
+        "block",
+        lambda event: print("block:", event["block"]),
+    )
+    manager.add_event_listener(
+        "transaction",
+        lambda event: print("transaction:", event["transaction"]),
+    )
     manager.add(coin)
 
     try:
-        client = await manager.connect(coin)
-        await client.subscribe_headers()
-        await client.subscribe_address(address)
+        await manager.connect(coin)
+        await manager.subscribe_headers(coin)
+        await manager.subscribe_address(coin, address)
         await asyncio.Event().wait()
     finally:
         await manager.disconnect_all()

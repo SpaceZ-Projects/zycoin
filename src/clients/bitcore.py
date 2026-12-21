@@ -7,6 +7,13 @@ import re
 from typing import Any, Callable, Dict, List, Optional, Set
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
+from .api import (
+    ClientAPIMixin,
+    ClientCapabilityError,
+    normalize_utxos,
+)
+from .events import ClientEventEmitter
+
 IS_WEB = False
 logger = logging.getLogger(__name__)
 
@@ -19,7 +26,7 @@ except ModuleNotFoundError:
     import websockets
 
 
-class BitcoreClient:
+class BitcoreClient(ClientAPIMixin, ClientEventEmitter):
     """Async client for Bitcore/Insight APIs and their Socket.IO event stream.
 
     The client supports both:
@@ -49,6 +56,8 @@ class BitcoreClient:
             )
 
         self.coin: Any = coin
+        self.network = "mainnet"
+        self._init_event_emitter(coin, self.network)
         self.height: int = 0
         self.base_url: Optional[str] = coin.BITCORE_API.rstrip("/") if coin.BITCORE_API else None
         self.url: Optional[str] = self.base_url  # Backward-compatible public attribute.
@@ -284,6 +293,11 @@ class BitcoreClient:
             if self._connected.is_set():
                 return
             await self._connect()
+            if (
+                self.has_event_listeners("block")
+                and not self._headers_subscribed
+            ):
+                await self.subscribe_headers()
 
     async def _connect(self) -> None:
         """Connect using WebSocket, falling back to Engine.IO polling if needed."""
@@ -909,11 +923,24 @@ class BitcoreClient:
 
     async def _handle_block_event(self, block_hash: str) -> None:
         """Forward a new-block event to the registered callback."""
-        if self.on_block_events is None:
+        if (
+            self.on_block_events is None
+            and not self.has_event_listeners("block")
+        ):
             return
 
         status = await self.get("status")
         self._update_height_from_info(status)
+        block = {"hash": block_hash}
+        if isinstance(self.height, int) and self.height >= 0:
+            block["height"] = self.height
+        await self.emit_event(
+            "block",
+            block=block,
+            metadata={"source": "bitcore", "transport": self._active_transport},
+        )
+        if self.on_block_events is None:
+            return
         try:
             result = self.on_block_events({
                 "block": {
@@ -927,9 +954,22 @@ class BitcoreClient:
 
     async def _handle_address_event(self, transaction: Dict[str, Any]) -> None:
         """Forward an address transaction event to the registered callback."""
-        if self.on_address_events is None:
+        if (
+            self.on_address_events is None
+            and not self.has_event_listeners("transaction")
+        ):
             return
 
+        await self.emit_event(
+            "transaction",
+            transaction=transaction,
+            metadata={
+                "source": "bitcore",
+                "transport": self._active_transport,
+            },
+        )
+        if self.on_address_events is None:
+            return
         try:
             result = self.on_address_events({
                 "tx": transaction,
@@ -1013,26 +1053,29 @@ class BitcoreClient:
     @staticmethod
     def _normalize_utxos(utxos: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
         """Normalize Bitcore UTXOs to the common client representation."""
+        if utxos is None:
+            return []
+        normalized = normalize_utxos(utxos, None)
         return [
             {
-                "tx_hash": utxo.get("tx_hash") or utxo.get("txid"),
-                "tx_pos": utxo.get("tx_pos") or utxo.get("vout"),
-                "value": utxo.get("value") or utxo.get("satoshis"),
+                "tx_hash": utxo["tx_hash"],
+                "tx_pos": utxo["tx_pos"],
+                "value": utxo["value"],
             }
-            for utxo in utxos or []
+            for utxo in normalized
         ]
 
     def normalize_utxos(self, utxos: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
         """Backward-compatible wrapper for UTXO normalization."""
         return self._normalize_utxos(utxos)
 
-    async def get_balance(self, address: str) -> Dict[str, int]:
+    async def get_balance(self, address: str) -> Dict[str, Optional[int]]:
         """Return confirmed and unconfirmed balance for an address."""
         data = await self.get(f"addr/{address}")
 
         return {
-            "confirmed": data.get("balanceSat", 0),
-            "unconfirmed": data.get("unconfirmedBalanceSat", 0),
+            "confirmed": data.get("balanceSat"),
+            "unconfirmed": data.get("unconfirmedBalanceSat"),
         }
 
     async def get_history(self, address: str, limit: Optional[int] = 10) -> List[Dict[str, Any]]:
@@ -1094,7 +1137,7 @@ class BitcoreClient:
     # Unsupported Electrum-style methods
 
     async def estimate_fee(self, blocks: int) -> Any:
-        raise NotImplementedError(
+        raise ClientCapabilityError(
             "Bitcore does not provide a direct fee-estimation endpoint"
         )
 
@@ -1133,6 +1176,14 @@ class BitcoreClient:
         if status == self._status:
             return
         self._status = status
+        await self.emit_event(
+            "status",
+            status=status,
+            metadata={
+                "source": "bitcore",
+                "transport": self._active_transport,
+            },
+        )
         if self.on_status is None:
             return
 

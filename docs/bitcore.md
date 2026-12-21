@@ -37,7 +37,7 @@ polling, and WebSocket resources.
 | `get(endpoint)` / `post(endpoint, data=None)` | Perform an HTTP JSON request under the configured API mount. |
 | `subscribe_headers()` / `unsubscribe_headers()` | Subscribe/unsubscribe to block synchronization and inventory events. |
 | `subscribe_address(address)` / `unsubscribe_address(address)` | Subscribe/unsubscribe to address transaction events. |
-| `get_balance(address)` | Return `{"confirmed": ..., "unconfirmed": ...}` in satoshis. |
+| `get_balance(address)` | Return `{"confirmed": ..., "unconfirmed": ...}` in the coin's smallest unit. |
 | `get_history(address, limit=10)` | Return normalized `tx_hash` and `height` entries. |
 | `get_listunspent(address)` | Return normalized `tx_hash`, `tx_pos`, and `value` entries. |
 | `get_mempool(address)` | Fetch the service mempool and filter transactions involving the address. |
@@ -47,8 +47,10 @@ polling, and WebSocket resources.
 | `ping()` | Send an Engine.IO heartbeat when a WebSocket is active. |
 
 `estimate_fee`, `get_fee_histogram`, `get_relay_fee`, and
-`get_donation_address` exist but raise `NotImplementedError` on this client.
-Use Electrum for those server operations.
+`get_donation_address` exist but raise `ClientCapabilityError` on this client.
+Use Electrum for fee estimation. The shared `get_utxos(address)` API is also
+available; for protocol-independent normalized results, use
+[ClientManager](client-manager.md).
 
 ## Example
 

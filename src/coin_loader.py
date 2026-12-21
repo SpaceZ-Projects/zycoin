@@ -27,9 +27,20 @@ _REQUIRED_FIELDS = frozenset({
     "OVERWINTERED",
     "VERSION_GROUP_ID",
 })
+_OPTIONAL_FIELDS = frozenset({
+    "LIGHTWALLETD_SERVERS",
+    "LIGHTWALLETD_TESTNET_SERVERS",
+})
 _COIN_ID = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _HEX = re.compile(r"^(?:[0-9a-fA-F]{2})+$")
 _PORTS = frozenset({"t", "s", "w"})
+
+
+@dataclass(frozen=True)
+class LightwalletdServer:
+    host: str
+    port: int
+    tls: bool
 
 
 @dataclass(frozen=True)
@@ -52,6 +63,8 @@ class CoinConfig:
     TX_VERSION: int
     OVERWINTERED: bool
     VERSION_GROUP_ID: int | None
+    LIGHTWALLETD_SERVERS: tuple[LightwalletdServer, ...] = ()
+    LIGHTWALLETD_TESTNET_SERVERS: tuple[LightwalletdServer, ...] = ()
 
 
 def _fail(path: Path, message: str) -> ValueError:
@@ -122,6 +135,40 @@ def _parse_servers(data, path):
     return tuple(value)
 
 
+def _parse_lightwalletd_servers(data, field_name, path):
+    value = data.get(field_name, [])
+    if not isinstance(value, list):
+        raise _fail(path, f"{field_name} must be an array")
+
+    servers = []
+    seen = set()
+    for index, server in enumerate(value):
+        field = f"{field_name}[{index}]"
+        if not isinstance(server, dict) or set(server) != {"host", "port", "tls"}:
+            raise _fail(path, f"{field} must contain exactly host, port, and tls")
+        host = server["host"]
+        if (
+            not isinstance(host, str)
+            or not host.strip()
+            or any(character.isspace() for character in host)
+            or "/" in host
+            or "://" in host
+        ):
+            raise _fail(path, f"{field}.host must be a hostname")
+        port = server["port"]
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise _fail(path, f"{field}.port must be an integer from 1 to 65535")
+        tls = server["tls"]
+        if not isinstance(tls, bool):
+            raise _fail(path, f"{field}.tls must be a boolean")
+        normalized = (host.casefold(), port)
+        if normalized in seen:
+            raise _fail(path, f"{field} duplicates a Lightwalletd host and port")
+        seen.add(normalized)
+        servers.append(LightwalletdServer(host=host, port=port, tls=tls))
+    return tuple(servers)
+
+
 def _parse_headers(data, field, path):
     value = data[field]
     if not isinstance(value, dict) or not value:
@@ -163,7 +210,7 @@ def _parse_coin(data, path):
         raise _fail(path, "configuration must be a JSON object")
     actual_fields = set(data)
     missing = _REQUIRED_FIELDS - actual_fields
-    unknown = actual_fields - _REQUIRED_FIELDS
+    unknown = actual_fields - _REQUIRED_FIELDS - _OPTIONAL_FIELDS
     if missing:
         raise _fail(path, f"missing required fields: {', '.join(sorted(missing))}")
     if unknown:
@@ -214,6 +261,16 @@ def _parse_coin(data, path):
         TX_VERSION=tx_version,
         OVERWINTERED=overwintered,
         VERSION_GROUP_ID=version_group_id,
+        LIGHTWALLETD_SERVERS=_parse_lightwalletd_servers(
+            data,
+            "LIGHTWALLETD_SERVERS",
+            path,
+        ),
+        LIGHTWALLETD_TESTNET_SERVERS=_parse_lightwalletd_servers(
+            data,
+            "LIGHTWALLETD_TESTNET_SERVERS",
+            path,
+        ),
     )
 
 

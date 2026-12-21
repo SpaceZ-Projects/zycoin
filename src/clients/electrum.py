@@ -9,6 +9,8 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from ..crypto import address_to_scripthash
+from .api import ClientAPIMixin
+from .events import ClientEventEmitter
 
 IS_WEB = False
 logger = logging.getLogger(__name__)
@@ -20,7 +22,7 @@ except ModuleNotFoundError:
     import websockets
 
 
-class ElectrumClient:
+class ElectrumClient(ClientAPIMixin, ClientEventEmitter):
     """Asynchronous Electrum protocol client supporting TCP, SSL, and WebSockets.
     
     Manages connection lifecycles, JSON-RPC requests, keepalive pings, and real-time
@@ -34,6 +36,8 @@ class ElectrumClient:
         timeout: float = 30,
     ) -> None:
         self.coin = coin
+        self.network = "mainnet"
+        self._init_event_emitter(coin, self.network)
         self.height: int = 0
         self.protocol: str = protocol or ("wss" if IS_WEB else "ssl")
         self.timeout = timeout
@@ -66,6 +70,7 @@ class ElectrumClient:
         self._status: Optional[str] = None
         self._notification_tasks: set[asyncio.Task] = set()
         self._headers_subscribed = False
+        self._last_header_event_hash: Optional[str] = None
 
     def is_connected(self) -> bool:
         return (
@@ -179,6 +184,11 @@ class ElectrumClient:
                         self._connected.set()
                         await self._notify_status("connected")
                         await self._restore_subscriptions()
+                        if (
+                            self.has_event_listeners("block")
+                            and not self._headers_subscribed
+                        ):
+                            await self._subscribe_headers_connected()
                         if (
                             self._keepalive_task is None
                             or self._keepalive_task.done()
@@ -381,20 +391,46 @@ class ElectrumClient:
         if status == self._status:
             return
         self._status = status
+        await self.emit_event(
+            "status",
+            status=status,
+            metadata={"source": "electrum"},
+        )
         if self.on_status is None:
             return
-        result = self.on_status(status)
-        if inspect.isawaitable(result):
-            await result
+        try:
+            result = self.on_status(status)
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            logger.exception("Electrum status callback failed")
 
     async def _restore_subscriptions(self) -> None:
         if self._headers_subscribed:
-            await self._send_connected("blockchain.headers.subscribe")
+            response = await self._send_connected(
+                "blockchain.headers.subscribe"
+            )
+            await self._handle_initial_header(response)
         for scripthash in tuple(self._subscribed_addresses):
             await self._send_connected(
                 "blockchain.scripthash.subscribe",
                 [scripthash],
             )
+
+    async def _subscribe_headers_connected(self) -> None:
+        self._headers_subscribed = True
+        response = await self._send_connected("blockchain.headers.subscribe")
+        await self._handle_initial_header(response)
+
+    async def _handle_initial_header(self, response: Any) -> None:
+        if not isinstance(response, dict):
+            return
+        height = response.get("height")
+        header_hex = response.get("hex")
+        if isinstance(height, int) and not isinstance(height, bool):
+            self.height = height
+        if isinstance(header_hex, str):
+            await self._handle_block_header(header_hex, height)
 
     async def _close_transport(self) -> None:
         await self._cancel_task("reader_task")
@@ -450,15 +486,19 @@ class ElectrumClient:
             else:
                 method = msg.get("method")
                 if method == "blockchain.headers.subscribe":
-                    if self.on_block_events:
-                        self.height = msg["params"][0]["height"]
-                        header_hex = msg["params"][0]["hex"]
+                    if self.on_block_events or self.has_event_listeners("block"):
+                        header = msg["params"][0]
+                        self.height = header["height"]
+                        header_hex = header["hex"]
                         self._spawn_notification(
-                            self._handle_block_header(header_hex)
+                            self._handle_block_header(header_hex, self.height)
                         )
 
                 elif method == "blockchain.scripthash.subscribe":
-                    if self.on_address_events:
+                    if (
+                        self.on_address_events
+                        or self.has_event_listeners("transaction")
+                    ):
                         scripthash = msg["params"][0]
                         address = self._subscribed_addresses.get(scripthash)
                         if address:
@@ -469,24 +509,63 @@ class ElectrumClient:
         except Exception as exc:
             logger.error("Electrum notification handling failed: %s", exc)
 
-    async def _handle_block_header(self, header_hex: str) -> None:
+    async def _handle_block_header(
+        self,
+        header_hex: str,
+        height: Optional[int] = None,
+    ) -> None:
         """Decodes a block header and invokes the block event callback."""
         header = bytes.fromhex(header_hex)
         blockhash = hashlib.sha256(hashlib.sha256(header).digest()).digest()[::-1].hex()
-        data = {"block": {"hash": blockhash}}
-        result = self.on_block_events(data)
-        if inspect.isawaitable(result):
-            await result
+        duplicate = blockhash == self._last_header_event_hash
+        if not duplicate:
+            self._last_header_event_hash = blockhash
+        block = {"hash": blockhash}
+        if height is not None:
+            block["height"] = height
+        if not duplicate:
+            await self.emit_event(
+                "block",
+                block=block,
+                metadata={"source": "electrum", "subscription": "headers"},
+            )
+        if self.on_block_events is not None:
+            try:
+                result = self.on_block_events({
+                    "block": {"hash": blockhash}
+                })
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:
+                logger.exception("Electrum block callback failed")
 
     async def _handle_scripthash_notification(self, address: str) -> None:
         """Fetches pending transactions for an updated address script hash."""
         mempool = await self.get_mempool(address)
         txids = {tx["tx_hash"]: tx for tx in mempool}
         for txid in txids:
-            data = {"tx": {"address": address, "txid": txid}}
-            result = self.on_address_events(data)
-            if inspect.isawaitable(result):
-                await result
+            transaction = {
+                "address": address,
+                "txid": txid,
+                "confirmed": False,
+            }
+            await self.emit_event(
+                "transaction",
+                transaction=transaction,
+                metadata={
+                    "source": "electrum",
+                    "subscription": "blockchain.scripthash.subscribe",
+                },
+            )
+            if self.on_address_events is not None:
+                try:
+                    result = self.on_address_events({
+                        "tx": {"address": address, "txid": txid}
+                    })
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception:
+                    logger.exception("Electrum transaction callback failed")
 
     async def send(
         self,
@@ -567,7 +646,7 @@ class ElectrumClient:
         """Subscribes to block header notifications."""
         self._headers_subscribed = True
         response = await self.send("blockchain.headers.subscribe")
-        self.height = response["height"]
+        await self._handle_initial_header(response)
         return response
 
     async def unsubscribe_headers(self) -> Any:

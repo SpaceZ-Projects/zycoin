@@ -20,6 +20,11 @@ length.
 These are Base58Check transparent-address helpers. They do not provide Bech32
 or shielded address support.
 
+For Bitcoin, ZyCoin recognizes standard mainnet P2PKH prefix `0x00` and P2SH
+prefix `0x05`, and uses WIF prefix `0x80`. The current address helpers are
+Base58Check-only; Bech32, SegWit, and Taproot address formats are not
+implemented.
+
 For Litecoin, ZyCoin recognizes P2PKH prefix `0x30` and the configured P2SH
 prefix `0x32`. Litecoin Core also has a `0x05` P2SH version, but the current
 single-prefix coin model does not recognize it. Litecoin's official Bech32 HRP

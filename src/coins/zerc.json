@@ -2,7 +2,7 @@
   "ID": "zerc",
   "NAME": "ZeroClassic",
   "SYMBOL": "ZERC",
-  "BIP44_COIN_TYPE": 133,
+  "BIP44_COIN_TYPE": 1333,
   "WIF_PREFIX": 128,
   "ADDRTYPE_P2PKH": "1CB8",
   "ADDRTYPE_P2SH": "1CBD",

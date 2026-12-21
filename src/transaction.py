@@ -28,7 +28,7 @@ class BCDataStream(object):
 
     def read_string(self, encoding='ascii'):
         if self.input is None:
-            raise ("call write(bytes) before trying to deserialize")
+            raise ValueError("call write(bytes) before trying to deserialize")
 
         length = self.read_compact_size()
 
@@ -40,12 +40,15 @@ class BCDataStream(object):
         self.write(string)
 
     def read_bytes(self, length):
-        try:
-            result = self.input[self.read_cursor:self.read_cursor+length]
-            self.read_cursor += length
-            return result
-        except IndexError:
-            raise ("attempt to read past end of buffer")
+        if (
+            self.input is None
+            or length < 0
+            or self.read_cursor + length > len(self.input)
+        ):
+            raise ValueError("attempt to read past end of buffer")
+        result = self.input[self.read_cursor:self.read_cursor + length]
+        self.read_cursor += length
+        return result
         
 
     def read_boolean(self): return self.read_bytes(1)[0] != chr(0)
@@ -66,6 +69,8 @@ class BCDataStream(object):
 
     def read_compact_size(self):
         try:
+            if self.input is None or self.read_cursor >= len(self.input):
+                raise ValueError("attempt to read past end of buffer")
             size = self.input[self.read_cursor]
             self.read_cursor += 1
             if size == 253:
@@ -76,11 +81,11 @@ class BCDataStream(object):
                 size = self._read_num('<Q')
             return size
         except IndexError:
-            raise ("attempt to read past end of buffer")
+            raise ValueError("attempt to read past end of buffer")
 
     def write_compact_size(self, size):
         if size < 0:
-            raise ("attempt to write size < 0")
+            raise ValueError("attempt to write size < 0")
         elif size < 253:
             self.write(bytes([size]))
         elif size < 2**16:
@@ -300,13 +305,16 @@ def deserialize(raw, coin=DEFAULT_COIN):
 
     if overwintered:
         if version not in [3, 4]:
-            raise ('Overwintered transaction'
-                                          ' with invalid version=%d' % version)
+            raise ValueError(
+                'Overwintered transaction with invalid version=%d' % version
+            )
         ver_group_id = vds.read_uint32()
         if (version == 3 and ver_group_id != OVERWINTERED_VERSION_GROUP_ID or
             version == 4 and ver_group_id != SAPLING_VERSION_GROUP_ID):
-            raise ('Overwintered transaction with wrong'
-                                          ' versionGroupId=%X' % ver_group_id)
+            raise ValueError(
+                'Overwintered transaction with wrong versionGroupId=%X'
+                % ver_group_id
+            )
         d['versionGroupId'] = ver_group_id
 
     d['overwintered'] = overwintered
@@ -341,6 +349,8 @@ def deserialize(raw, coin=DEFAULT_COIN):
             if version == 4:
                 d['bindingSig'] = vds.read_bytes(64)
 
+    if vds.read_cursor != len(vds.input):
+        raise ValueError("transaction contains trailing bytes")
     return d
 
 
@@ -414,9 +424,10 @@ class Transaction:
             txin['x_pubkeys'] = x_pubkeys = list(x_pubkeys)
         return pubkeys, x_pubkeys
 
-    def update_signatures(self, raw):
+    def update_signatures(self, raw, *, branch_id=None):
         """Add new signatures to a transaction"""
         d = deserialize(raw, self.coin)
+        self._validate_zec_signing(branch_id)
         for i, txin in enumerate(self.inputs()):
             pubkeys, x_pubkeys = self.get_sorted_pubkeys(txin, self.coin)
             sigs1 = txin.get('signatures')
@@ -424,7 +435,7 @@ class Transaction:
             for sig in sigs2:
                 if sig in sigs1:
                     continue
-                pre_hash = crypto.Hash(crypto.bfh(self.serialize_preimage(i)))
+                pre_hash = self.signature_hash(i, branch_id=branch_id)
                 order = ecdsa.ecdsa.generator_secp256k1.order()
                 r, s = ecdsa.util.sigdecode_der(crypto.bfh(sig[:-2]), order)
                 sig_string = ecdsa.util.sigencode_string(r, s, order)
@@ -761,7 +772,79 @@ class Transaction:
         s, r = self.signature_count()
         return r == s
 
-    def sign(self, keypairs):
+    def _validate_zec_signing(self, branch_id):
+        if self.coin.ID != "zec":
+            return
+        if self.raw is not None:
+            self.deserialize()
+        if (
+            self.version != 4
+            or self.overwintered is not True
+            or self.versionGroupId != SAPLING_VERSION_GROUP_ID
+        ):
+            raise ValueError(
+                "ZEC signing only supports Overwintered v4 Sapling transactions"
+            )
+        if (
+            self.valueBalance != 0
+            or self.shieldedSpends
+            or self.shieldedOutputs
+            or self.joinSplits
+        ):
+            raise ValueError("ZEC shielded transaction components are unsupported")
+        if isinstance(branch_id, bool) or not isinstance(branch_id, int):
+            raise ValueError(
+                "ZEC signing requires an explicit server-validated consensus branch ID"
+            )
+        if not 0 <= branch_id <= 0xFFFFFFFF:
+            raise ValueError("Consensus branch ID must be a 32-bit unsigned integer")
+        if not self.inputs() or not self.outputs():
+            raise ValueError("ZEC signing requires transparent inputs and outputs")
+        for txin in self.inputs():
+            if txin.get("type") != "p2pkh":
+                raise ValueError("ZEC signing only supports P2PKH inputs")
+            if txin.get("previous_transaction_verified") is not True:
+                raise ValueError(
+                    "ZEC inputs must be verified against their previous transaction"
+                )
+        for output_type, address, _ in self.outputs():
+            if output_type != crypto.TYPE_ADDRESS:
+                raise ValueError("ZEC signing only supports P2PKH outputs")
+            address_type, _ = crypto.b58_address_to_hash160(address, self.coin)
+            if address_type != self.coin.ADDRTYPE_P2PKH:
+                raise ValueError("ZEC signing only supports P2PKH outputs")
+
+    def signature_hash(self, index, *, branch_id=None):
+        if self.overwintered:
+            if self.coin.ID == "zec":
+                self._validate_zec_signing(branch_id)
+                selected_branch_id = branch_id
+            else:
+                selected_branch_id = (
+                    self.coin.BRANCH_ID if branch_id is None else branch_id
+                )
+                if (
+                    isinstance(selected_branch_id, bool)
+                    or not isinstance(selected_branch_id, int)
+                    or not 0 <= selected_branch_id <= 0xFFFFFFFF
+                ):
+                    raise ValueError("Consensus branch ID must be a 32-bit integer")
+            data = crypto.bfh(self.serialize_preimage(index))
+            person = (
+                b"ZcashSigHash"
+                + selected_branch_id.to_bytes(4, "little")
+            )
+            return hashlib.blake2b(
+                data,
+                digest_size=32,
+                person=person,
+            ).digest()
+        if branch_id is not None:
+            raise ValueError("A consensus branch ID applies only to Overwintered transactions")
+        return crypto.Hash(crypto.bfh(self.serialize_preimage(index)))
+
+    def sign(self, keypairs, *, branch_id=None):
+        self._validate_zec_signing(branch_id)
         for i, txin in enumerate(self.inputs()):
             num = txin['num_sig']
             pubkeys, x_pubkeys = self.get_sorted_pubkeys(txin, self.coin)
@@ -772,15 +855,7 @@ class Transaction:
                 if x_pubkey in keypairs.keys():
                     sec, compressed = keypairs.get(x_pubkey)
                     pubkey = crypto.public_key_from_private_key(sec, compressed)
-                    if self.overwintered:
-                        data = crypto.bfh(self.serialize_preimage(i))
-                        person = (
-                            b'ZcashSigHash'
-                            + self.coin.BRANCH_ID.to_bytes(4, 'little')
-                        )
-                        pre_hash = hashlib.blake2b(data, digest_size=32, person=person).digest()
-                    else:
-                        pre_hash = crypto.Hash(crypto.bfh(self.serialize_preimage(i)))
+                    pre_hash = self.signature_hash(i, branch_id=branch_id)
                     pkey = crypto.regenerate_key(sec)
                     secexp = pkey.secret
                     private_key = crypto.MySigningKey.from_secret_exponent(secexp, curve = crypto.SECP256k1)
@@ -800,7 +875,7 @@ class Transaction:
             if type == crypto.TYPE_ADDRESS:
                 addr = x
             elif type == crypto.TYPE_PUBKEY:
-                addr = crypto.public_key_to_p2pkh(crypto.bfh(x))
+                addr = crypto.public_key_to_p2pkh(crypto.bfh(x), self.coin)
             else:
                 addr = 'SCRIPT ' + x
             o.append((addr,v))

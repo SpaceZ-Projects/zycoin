@@ -10,8 +10,9 @@ helpers, and transparent transaction serialization/signing.
 ## Requirements and installation
 
 - Python **3.10 or newer** (`setup.py` declares `python_requires=">=3.10"`).
-- Installing the package installs its declared cryptography, HTTP, and
-  WebSocket dependencies. Browser/Pyodide builds use browser APIs instead.
+- Installing the package installs the declared crypto, HTTP, WebSocket, and
+  gRPC dependencies. Ledger support is optional and requires the
+  `zycoin[hardware]` extra; see [Ledger hardware support](ledger-hardware.md).
 
 Install the published package:
 
@@ -87,9 +88,9 @@ print(coin.NAME, coin.SYMBOL)
 ## Running examples
 
 Examples that contact services are marked **Live network required** in their
-docstrings. They use environment variables for addresses and private inputs;
-set only values you control. The local examples do not contact blockchain
-services. Do not use sample/test keys for funds.
+docstrings. They use environment variables or command-line arguments for
+addresses and private inputs; set only values you control. The local examples
+do not contact blockchain services. Do not use sample/test keys for funds.
 
 ## Next steps
 

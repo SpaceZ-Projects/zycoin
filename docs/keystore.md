@@ -14,6 +14,7 @@ from zycoin.coin_loader import get_coin
 from zycoin.keystore import bip44_derivation
 
 print(bip44_derivation(0, get_coin("ltc")))  # m/44'/2'/0'
+print(bip44_derivation(0, get_coin("btc")))  # m/44'/0'/0'
 ```
 
 The selected coin is required. `from_bip39_seed(mnemonic, passphrase,
@@ -93,3 +94,8 @@ secret wallet data; do not print it or commit it.
 
 For address and WIF conversion, see [Cryptography](cryptography.md). For
 transaction signing, see [Transactions](transactions.md).
+
+Ledger keystores are a separate optional hardware API under
+`zycoin.hardware.ledger`; they derive public keys and request device signing
+without loading private keys into the host. Supported app/coin/profile
+combinations are listed in [Ledger hardware support](ledger-hardware.md).

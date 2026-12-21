@@ -12,15 +12,24 @@ async def main():
         raise SystemExit("Set ZYCOIN_ADDRESS before running this example.")
 
     manager = ClientManager()
-    manager.on_status = lambda event: print("status:", event)
-    manager.on_block_events = lambda event: print("block:", event)
-    manager.on_address_events = lambda event: print("transaction:", event)
+    manager.add_event_listener(
+        "status",
+        lambda event: print("status:", event["status"]),
+    )
+    manager.add_event_listener(
+        "block",
+        lambda event: print("block:", event["block"]),
+    )
+    manager.add_event_listener(
+        "transaction",
+        lambda event: print("transaction:", event["transaction"]),
+    )
     manager.add("btcz")
 
     try:
-        client = await manager.connect("btcz")
-        await client.subscribe_headers()
-        await client.subscribe_address(address)
+        await manager.connect("btcz")
+        await manager.subscribe_headers("btcz")
+        await manager.subscribe_address("btcz", address)
         await asyncio.Event().wait()
     finally:
         await manager.disconnect_all()

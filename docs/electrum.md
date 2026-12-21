@@ -43,7 +43,7 @@ Every listed method is asynchronous:
 | `subscribe_headers()` | Subscribe to headers and return the initial header result. |
 | `unsubscribe_headers()` | Request header unsubscription. |
 | `subscribe_address(address)` / `unsubscribe_address(address)` | Subscribe/unsubscribe using the coin-aware script hash. |
-| `get_balance(address)` | Server balance mapping in satoshis. |
+| `get_balance(address)` | Server balance mapping in the coin's smallest unit. |
 | `get_history(address)` | Electrum transaction history list. |
 | `get_listunspent(address)` | Electrum UTXO list. |
 | `get_mempool(address)` | Unconfirmed transaction list for the address. |
@@ -58,6 +58,12 @@ Every listed method is asynchronous:
 
 RPC responses and unsupported-method errors come from the connected server;
 the client does not fabricate successful values.
+
+Electrum also implements the shared `get_utxos(address)` and
+`get_fee(blocks=...)` aliases. Wallet code that needs identical result
+structures across protocols should use the normalized
+[ClientManager API](client-manager.md); direct client methods retain Electrum's
+server response types.
 
 ## TCP and SSL example
 
@@ -85,6 +91,11 @@ KMD currently has TCP port 10001 and SSL port 20001 configured. LTC uses TCP
 50001 and SSL 50002. Neither coin has an Electrum WebSocket port. BTCZ and FLUX
 have configured TCP, SSL, and WebSocket TLS ports; ZER and ZERC have no
 Electrum server hosts in their JSON files.
+
+BTC currently uses SSL on port 50002 only. Its configured hostnames are
+selected from the user-supplied Bitcoin Electrum directory; hosts requiring
+different per-server ports are not representable by the current coin-wide
+port configuration.
 
 ## Errors and notifications
 

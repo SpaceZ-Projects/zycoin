@@ -28,7 +28,9 @@ print(tuple(COINS))
 
 ## Required JSON fields
 
-The loader requires all fields; missing and unknown fields are rejected.
+The loader requires all core fields; missing and unknown fields are rejected.
+`LIGHTWALLETD_SERVERS` and `LIGHTWALLETD_TESTNET_SERVERS` are optional
+transport fields.
 
 | Field | JSON representation |
 |---|---|
@@ -42,16 +44,41 @@ The loader requires all fields; missing and unknown fields are rejected.
 | `XPUB_HEADERS`, `XPRV_HEADERS` | Non-empty objects of unique 32-bit integer headers. |
 | `OVERWINTERED` | Boolean. |
 | `VERSION_GROUP_ID` | Integer when Overwintered, otherwise `null`. |
+| `LIGHTWALLETD_SERVERS` | Optional array of unique `{host, port, tls}` records; ports are integers and TLS is boolean. |
+| `LIGHTWALLETD_TESTNET_SERVERS` | Optional separate array of unique `{host, port, tls}` testnet endpoints; it does not define testnet coin or wallet parameters. |
 
-The JSON schema does not include testnet or network profiles. Values are
-validated for structure and type, not for consensus correctness or live service
-availability.
+Coin metadata and address/transaction parameters remain mainnet-only; the
+schema has no testnet derivation or transaction profile. ZEC alone has a
+separate `LIGHTWALLETD_TESTNET_SERVERS` list for explicitly selected,
+connectivity-only testing. `TESTNET` flags and network-profile abstractions
+remain invalid. Values are validated for structure and type, not for consensus
+correctness or live service availability.
 
 Litecoin's JSON lists only verified TCP/SSL ports shared by all selected
 servers. Litecoin Core defines a Bech32 HRP (`ltc`), but `CoinConfig` does not
 store it because the current address helpers implement Base58Check only. LTC's
 `BRANCH_ID` is zero and unused because its transaction format is not
 Overwintered.
+
+Bitcoin's JSON uses mainnet P2PKH/P2SH prefixes `00`/`05`, WIF prefix `128`,
+standard `xpub`/`xprv` headers, and BIP44 coin type `0`. The configured
+Electrum hosts share SSL port `50002`; the current schema cannot represent
+different ports per host, so candidates on ports `52002` and `60002` are
+omitted. BTC's `BRANCH_ID` is zero and unused for its non-Overwintered
+transaction format.
+
+ZERC uses BIP44 coin type `1333`. ZEC has a separate mainnet configuration with
+BIP44 coin type `133` and transparent Lightwalletd endpoints. The ZEC
+`BRANCH_ID` is not stable configuration: consensus selects it by block height,
+so signing uses the connected server's active branch ID only for the next block
+and refuses a scheduled upgrade boundary.
+
+Lightwalletd is gRPC and must not be encoded in `DEFAULT_PORTS` or `SERVERS`,
+which represent Electrum. ZEC uses separate `LIGHTWALLETD_SERVERS` and
+`LIGHTWALLETD_TESTNET_SERVERS` lists; each entry contains `host`, integer
+`port`, and boolean `tls`. `ClientManager.add("zec")` selects mainnet, while
+testnet requires explicit `network="testnet"` and can only fail over to
+testnet endpoints.
 
 ## Adding a coin
 
