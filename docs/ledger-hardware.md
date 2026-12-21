@@ -55,13 +55,7 @@ address encoding.
 
 No physical Ledger device has been used for these validations. In particular,
 USB/HID discovery, physical-device behavior, app installation on hardware,
-live-network transaction validation, and broadcast are not claimed. See the
-[BTC capability report](../workspace/reports/btc-ledger-capability-enablement.md),
-[BTC multi-target report](../workspace/reports/btc-ledger-multi-target-validation.md),
-[LTC capability report](../workspace/reports/ltc-ledger-capability-enablement.md),
-[LTC multi-target report](../workspace/reports/ltc-ledger-multi-target-validation.md),
-[BTCZ validation report](../workspace/reports/ledger-multi-target-speculos.md),
-and [ZEC capability report](../workspace/reports/zec-ledger-capability-enablement.md).
+live-network transaction validation, and broadcast are not claimed.
 
 ## Inspect capability and derive an address
 
